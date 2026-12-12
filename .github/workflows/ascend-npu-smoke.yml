@@ -1,0 +1,18 @@
+name: Ascend NPU smoke test
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  npu-smoke:
+    # Single-card Ascend 910B4 runner from the Ascend runner guide.
+    runs-on: linux-aarch64-a2b4-1
+    timeout-minutes: 5
+    container:
+      # ascendai/cann:9.2.0-910b-ubuntu22.04-py3.11 (ARM64 manifest)
+      image: ascendai/cann@sha256:1dec9c1e4bd403548b3f30efc54d8b2d3d1352e75d241306a16c8dcbc18533b9
+    steps:
+      - name: Show Ascend NPU information
+        run: npu-smi info
