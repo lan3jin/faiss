@@ -1,0 +1,18 @@
+name: Ascend NPU smoke test
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  npu-smoke:
+    runs-on: linux-aarch64-a2-1
+    timeout-minutes: 10
+    container:
+      image: ascendai/cann:latest
+    steps:
+      - name: Show NPU information
+        run: |
+          set -eu
+          uname -m
+          npu-smi info
