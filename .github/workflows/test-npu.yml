@@ -1,11 +1,12 @@
-name: Ascend NPU smoke test
+name: Test NPU
 on:
   workflow_dispatch:
 
 permissions: {}
 
 jobs:
-  npu-smoke:
+  linux-arm64-npu:
+    name: Linux arm64 Ascend NPU smoke test
     runs-on: linux-aarch64-a2-1
     timeout-minutes: 10
     container:
