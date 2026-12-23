@@ -1,0 +1,130 @@
+# Milvus Ascend 示例镜像：Ascend A3（910_93），Ubuntu 22.04。
+# 构建：prepare.sh 拉取固定版本 Milvus / Knowhere 源码并打补丁，build.sh ops
+# 编译 NPU 算子，build.sh milvus 编译启用 ASCEND_FLAT 索引的 Milvus；容器由
+# entrypoint.sh 启动 Milvus standalone 并执行 flat 检索 demo。
+# 仅限 aarch64 主机，构建上下文为 Faiss 仓库根目录，需 BuildKit（Conan / Cargo /
+# Go / ccache 缓存经 cache mount 复用，不写入镜像层）：
+#   docker build -f faiss/npu/examples/milvus-ascend/docker/Dockerfile.a3.ubuntu -t <tag> .
+
+ARG CANN_VERSION=9.2.0
+FROM swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:${CANN_VERSION}-a3-ubuntu22.04-py3.12
+
+ARG CANN_VERSION
+ARG GO_VERSION=1.24.6
+ARG RUST_VERSION=1.83.0
+ARG CONAN_VERSION=1.64.1
+ARG CMAKE_VERSION=3.31.6
+ARG BUILD_JOBS=16
+ARG COMPUTE_UNIT=ascend910_93
+ARG PIP_INDEX_URL=https://repo.huaweicloud.com/repository/pypi/simple
+ARG GO_DOWNLOAD_URL=https://golang.google.cn/dl/go${GO_VERSION}.linux-arm64.tar.gz
+ARG RUSTUP_DIST_SERVER=https://rsproxy.cn
+ARG RUSTUP_UPDATE_ROOT=https://rsproxy.cn/rustup
+ARG CARGO_REGISTRY=sparse+https://rsproxy.cn/index/
+ARG MILVUS_REPO_URL
+ARG KNOWHERE_REPO_URL
+
+LABEL org.opencontainers.image.source="https://gitcode.com/Ascend/faiss" \
+    org.opencontainers.image.version="milvus-2.5.19-cann-${CANN_VERSION}" \
+    org.opencontainers.image.description="Milvus standalone with NPU Flat index (ASCEND_FLAT) for Ascend A3 (910_93) on Ubuntu 22.04" \
+    maintainer="Ascend/faiss maintainers"
+
+USER root
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+
+# COMPUTE_UNIT 导出后优先于 review.env 的同名默认值（ascend910b）；A3 为 ascend910_93。
+ENV CANN_ROOT=/usr/local/Ascend/ascend-toolkit/latest \
+    CANN_ENV_SCRIPT=/usr/local/Ascend/ascend-toolkit/set_env.sh \
+    CONAN_REQUEST_TIMEOUT=600 \
+    CONAN_RETRY=5 \
+    CONAN_RETRY_WAIT=10 \
+    CXXFLAGS=-Wno-error=address \
+    BUILD_JOBS=${BUILD_JOBS} \
+    CONAN_CPU_COUNT=${BUILD_JOBS} \
+    CARGO_BUILD_JOBS=${BUILD_JOBS} \
+    CMAKE_BUILD_PARALLEL_LEVEL=${BUILD_JOBS} \
+    COMPUTE_UNIT=${COMPUTE_UNIT}
+
+RUN set -eux; \
+    [[ "$(uname -m)" = aarch64 ]] || { echo "[ERROR] 必须在 aarch64 主机上构建：Ascend A2 / A3 均为 aarch64。" >&2; exit 1; }; \
+    [[ "${BUILD_JOBS}" =~ ^([89]|[12][0-9]|3[0-2])$ ]] || { echo "[ERROR] BUILD_JOBS 必须是 8-32 的整数。" >&2; exit 2; }
+
+# 基础镜像自带 Python 3.12 / pip / libstdc++.a，libopenblas-dev 头文件已在默认
+# 搜索路径；apt 的 cmake 3.22 低于 Knowhere 要求的 3.26.4，下一步经 pip 安装新版。
+RUN set -eux; \
+    export DEBIAN_FRONTEND=noninteractive; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends \
+        autoconf automake bc build-essential ca-certificates ccache curl gawk gfortran git \
+        libaio-dev libatomic1 libopenblas-dev libopenblas0 libssl-dev libtool libtool-bin \
+        m4 ninja-build patch pkg-config tar unzip uuid-dev wget zip; \
+    apt-get clean; \
+    rm -rf /var/lib/apt/lists/*
+
+# pip 安装的 cmake 路径在 PATH 中先于 /usr/bin；Rust 下载与 crates 索引默认用
+# rsproxy 镜像，可通过构建参数换回官方地址。
+RUN set -eux; \
+    python3 -m pip install --no-cache-dir "conan==${CONAN_VERSION}" "cmake==${CMAKE_VERSION}"; \
+    mkdir -p /usr/local/go; \
+    curl -fsSL --retry 5 "${GO_DOWNLOAD_URL}" | tar --strip-components=1 -xz -C /usr/local/go; \
+    export RUSTUP_DIST_SERVER RUSTUP_UPDATE_ROOT; \
+    curl -fsSL --retry 5 https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain "${RUST_VERSION}"; \
+    mkdir -p /root/.cargo; \
+    printf '[source.crates-io]\nreplace-with = "mirror"\n\n[source.mirror]\nregistry = "%s"\n\n[net]\ngit-fetch-with-cli = true\n' "${CARGO_REGISTRY}" > /root/.cargo/config.toml; \
+    /usr/local/go/bin/go version; \
+    cmake --version | head -1; \
+    /root/.cargo/bin/cargo --version
+
+ENV PATH=/root/.cargo/bin:/usr/local/go/bin:${PATH}
+
+WORKDIR /opt/faiss/faiss/npu/examples/milvus-ascend
+
+# 保持仓库目录层级以定位 Faiss 源码根目录；chmod 兼容不保留可执行位的检出。
+COPY faiss/npu /opt/faiss/faiss/npu
+RUN set -eux; \
+    chmod +x ./*.sh ./docker/entrypoint.sh; \
+    test -f "${CANN_ENV_SCRIPT}"; \
+    test -d "${CANN_ROOT}/include"; \
+    test -d "${CANN_ROOT}/lib64"; \
+    cp review.env.example review.env; \
+    sed -i "s|^CANN_VERSION=.*|CANN_VERSION=${CANN_VERSION}|" versions.env; \
+    if [[ -n "${MILVUS_REPO_URL:-}" ]]; then sed -i "s|^MILVUS_REPO_URL=.*|MILVUS_REPO_URL=${MILVUS_REPO_URL}|" versions.env; fi; \
+    if [[ -n "${KNOWHERE_REPO_URL:-}" ]]; then sed -i "s|^KNOWHERE_REPO_URL=.*|KNOWHERE_REPO_URL=${KNOWHERE_REPO_URL}|" versions.env; fi; \
+    ./prepare.sh review.env
+
+# 编译并安装 NPU 算子；安装到 CUSTOM_OPP_ROOT 后清理体积较大的中间产物。
+RUN set -eux; \
+    ./build.sh ops review.env; \
+    rm -rf /opt/faiss/faiss/npu/ops/build /opt/faiss/faiss/npu/ops/build_out
+
+# conan 缓存按操作系统加 id：缓存中留存的构建工具（如 Boost 的 b2）链接的是构建
+# 时镜像的 glibc，Ubuntu 22.04（2.35）与 openEuler 24.03（2.38+）互不兼容；其余
+# 缓存按内容寻址或按编译器区分，跨变体复用安全，不加 id。
+# milvus-proto 地址写死于 Milvus 的 download_milvus_proto.sh，MILVUS_PROTO_REPO_URL
+# 经 git url.insteadOf 重定向到镜像仓库（须含相同 tag），仅在本条命令内生效。
+ARG MILVUS_PROTO_REPO_URL
+RUN --mount=type=cache,id=conan-ubuntu22.04,target=/root/.conan,sharing=locked \
+    --mount=type=cache,target=/root/.cargo/registry,sharing=locked \
+    --mount=type=cache,target=/root/.cargo/git,sharing=locked \
+    --mount=type=cache,target=/root/go/pkg/mod,sharing=locked \
+    --mount=type=cache,target=/root/.cache/go-build,sharing=locked \
+    --mount=type=cache,target=/root/.cache/ccache,sharing=locked \
+    set -eux; \
+    if [[ -n "${MILVUS_PROTO_REPO_URL:-}" ]]; then \
+        export GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0="url.${MILVUS_PROTO_REPO_URL}.insteadOf" \
+            GIT_CONFIG_VALUE_0=https://github.com/milvus-io/milvus-proto.git; \
+    fi; \
+    ./build.sh milvus review.env
+
+# 预编译 flat demo 并将 Go 模块缓存写入镜像层，容器启动后 demo 可直接运行。
+RUN set -eux; \
+    source review.env; \
+    cd "$MILVUS_SOURCE_DIR/tests/go_client"; \
+    go mod download; \
+    go build -o /tmp/demo-build-check /opt/faiss/faiss/npu/examples/milvus-ascend/demo/main.go; \
+    rm -f /tmp/demo-build-check
+
+EXPOSE 19530 9091
+
+ENTRYPOINT ["/opt/faiss/faiss/npu/examples/milvus-ascend/docker/entrypoint.sh"]

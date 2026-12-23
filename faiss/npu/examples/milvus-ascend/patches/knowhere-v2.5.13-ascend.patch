@@ -1,0 +1,2167 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index b3652425089fa92351ce61b4f1e75a3d1753da09..146800654f3a9ba69aa5e29f9de7e571b8ba101a 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -39,6 +39,15 @@ knowhere_option(WITH_CCACHE "Build with ccache" ON)
+ knowhere_option(WITH_PROFILER "Build with profiler" OFF)
+ knowhere_option(WITH_FAISS_TESTS "Build with Faiss unit tests" OFF)
+ knowhere_option(WITH_LIGHT "Build with light weight version" OFF)
++knowhere_option(WITH_FAISS_NPU "Build embedded Ascend Faiss-NPU Flat" OFF)
++set(FAISS_NPU_SOURCE_DIR "" CACHE PATH
++    "Faiss source root containing the embedded NPU Flat component")
++
++if(WITH_FAISS_NPU)
++  if(WITH_LIGHT)
++    message(FATAL_ERROR "WITH_FAISS_NPU is not supported with WITH_LIGHT")
++  endif()
++endif()
+ 
+ # cardinal is an enterprise vector search engine and can only be enabled for
+ # cloud environment
+@@ -85,6 +94,9 @@ endif()
+ include(cmake/utils/platform_check.cmake)
+ include(cmake/utils/compile_flags.cmake)
+ include(cmake/libs/libfaiss.cmake)
++if(WITH_FAISS_NPU)
++  include(cmake/libs/libfaiss_npu.cmake)
++endif()
+ include(cmake/libs/libhnsw.cmake)
+ 
+ include_directories(thirdparty/faiss)
+@@ -175,6 +187,11 @@ if(NOT WITH_CUVS)
+   list(REMOVE_ITEM KNOWHERE_SRCS ${KNOWHERE_CUVS_SRCS})
+ endif()
+ 
++if(NOT WITH_FAISS_NPU)
++  knowhere_file_glob(GLOB_RECURSE KNOWHERE_ASCEND_SRCS src/index/ascend/*.cc)
++  list(REMOVE_ITEM KNOWHERE_SRCS ${KNOWHERE_ASCEND_SRCS})
++endif()
++
+ include_directories(src)
+ include_directories(include)
+ 
+@@ -198,6 +215,9 @@ if(NOT WITH_LIGHT)
+ endif()
+ 
+ add_library(knowhere SHARED ${KNOWHERE_SRCS})
++if(WITH_FAISS_NPU)
++  target_compile_definitions(knowhere PUBLIC KNOWHERE_WITH_FAISS_NPU=1)
++endif()
+ add_dependencies(knowhere ${KNOWHERE_LINKER_LIBS})
+ if(WITH_CUVS)
+   list(
+diff --git a/cmake/libs/libfaiss_npu.cmake b/cmake/libs/libfaiss_npu.cmake
+new file mode 100644
+index 0000000000000000000000000000000000000000..7da13b8fce2409a2ba4613748d0f7a45273f1e26
+--- /dev/null
++++ b/cmake/libs/libfaiss_npu.cmake
+@@ -0,0 +1,124 @@
++# Copyright (C) 2019-2023 Zilliz. All rights reserved.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++# http://www.apache.org/licenses/LICENSE-2.0
++
++if(NOT TARGET faiss)
++  message(FATAL_ERROR
++          "WITH_FAISS_NPU requires Knowhere's existing embedded faiss target")
++endif()
++
++if(NOT FAISS_NPU_SOURCE_DIR)
++  message(FATAL_ERROR "WITH_FAISS_NPU requires FAISS_NPU_SOURCE_DIR")
++endif()
++get_filename_component(FAISS_NPU_SOURCE_DIR "${FAISS_NPU_SOURCE_DIR}" ABSOLUTE)
++
++set(_faiss_npu_dir "${FAISS_NPU_SOURCE_DIR}/faiss/npu")
++if(NOT EXISTS "${_faiss_npu_dir}/utils/DeviceUtils.cpp")
++  message(FATAL_ERROR
++          "FAISS_NPU_SOURCE_DIR does not contain the Faiss-NPU Flat sources")
++endif()
++
++set(FAISS_NPU_CANN_ROOT "" CACHE PATH "CANN toolkit root for Faiss-NPU")
++if(NOT FAISS_NPU_CANN_ROOT AND DEFINED ENV{ASCEND_TOOLKIT_HOME})
++  set(FAISS_NPU_CANN_ROOT "$ENV{ASCEND_TOOLKIT_HOME}")
++endif()
++if(NOT FAISS_NPU_CANN_ROOT AND DEFINED ENV{ASCEND_HOME_PATH})
++  set(FAISS_NPU_CANN_ROOT "$ENV{ASCEND_HOME_PATH}")
++endif()
++if(NOT FAISS_NPU_CANN_ROOT)
++  message(FATAL_ERROR
++          "WITH_FAISS_NPU requires FAISS_NPU_CANN_ROOT, ASCEND_TOOLKIT_HOME, or ASCEND_HOME_PATH")
++endif()
++get_filename_component(FAISS_NPU_CANN_ROOT "${FAISS_NPU_CANN_ROOT}" ABSOLUTE)
++
++find_path(FAISS_NPU_ACL_INCLUDE_DIR acl/acl.h
++          HINTS "${FAISS_NPU_CANN_ROOT}/include" NO_DEFAULT_PATH)
++if(NOT FAISS_NPU_ACL_INCLUDE_DIR OR
++   NOT EXISTS "${FAISS_NPU_ACL_INCLUDE_DIR}/acl/acl_rt.h" OR
++   NOT EXISTS "${FAISS_NPU_ACL_INCLUDE_DIR}/aclnn/acl_meta.h" OR
++   NOT EXISTS "${FAISS_NPU_ACL_INCLUDE_DIR}/aclnn/aclnn_base.h" OR
++   NOT EXISTS "${FAISS_NPU_ACL_INCLUDE_DIR}/aclnnop/aclnn_cast.h" OR
++   NOT EXISTS "${FAISS_NPU_ACL_INCLUDE_DIR}/aclnnop/aclnn_add.h" OR
++   NOT EXISTS "${FAISS_NPU_ACL_INCLUDE_DIR}/aclnnop/aclnn_mm.h" OR
++   NOT EXISTS "${FAISS_NPU_ACL_INCLUDE_DIR}/aclnnop/aclnn_sub.h" OR
++   NOT EXISTS "${FAISS_NPU_ACL_INCLUDE_DIR}/aclnnop/aclnn_cat.h" OR
++   NOT EXISTS "${FAISS_NPU_ACL_INCLUDE_DIR}/aclnnop/aclnn_gather.h" OR
++   NOT EXISTS "${FAISS_NPU_ACL_INCLUDE_DIR}/aclnnop/aclnn_index_select.h" OR
++   NOT EXISTS "${FAISS_NPU_ACL_INCLUDE_DIR}/aclnnop/aclnn_topk.h")
++  message(FATAL_ERROR
++          "Required ACL, ACLNN, and ACLNNOP headers are missing under ${FAISS_NPU_CANN_ROOT}/include")
++endif()
++
++set(_FAISS_NPU_CANN_LIBRARY_HINTS
++    "${FAISS_NPU_CANN_ROOT}/lib64"
++    "${FAISS_NPU_CANN_ROOT}/aarch64-linux/lib64")
++find_library(FAISS_NPU_ASCENDCL_LIBRARY ascendcl
++             HINTS ${_FAISS_NPU_CANN_LIBRARY_HINTS} NO_DEFAULT_PATH)
++find_library(FAISS_NPU_NNOPBASE_LIBRARY nnopbase
++             HINTS ${_FAISS_NPU_CANN_LIBRARY_HINTS} NO_DEFAULT_PATH)
++find_library(FAISS_NPU_OPAPI_LIBRARY opapi
++             HINTS ${_FAISS_NPU_CANN_LIBRARY_HINTS} NO_DEFAULT_PATH)
++foreach(_required_library
++        FAISS_NPU_ASCENDCL_LIBRARY
++        FAISS_NPU_NNOPBASE_LIBRARY
++        FAISS_NPU_OPAPI_LIBRARY)
++  if(NOT ${_required_library})
++    message(FATAL_ERROR
++            "WITH_FAISS_NPU could not find ${_required_library} under ${FAISS_NPU_CANN_ROOT}")
++  endif()
++endforeach()
++
++set(FAISS_NPU_CUSTOM_OPP_PATH "" CACHE PATH
++    "Installed Faiss-NPU custom operator package root")
++set(_FAISS_NPU_CUSTOM_OPP_HINTS "")
++if(FAISS_NPU_CUSTOM_OPP_PATH)
++  list(APPEND _FAISS_NPU_CUSTOM_OPP_HINTS "${FAISS_NPU_CUSTOM_OPP_PATH}")
++endif()
++if(DEFINED ENV{ASCEND_CUSTOM_OPP_PATH})
++  string(REPLACE ":" ";" _FAISS_NPU_CUSTOM_OPP_ENV
++         "$ENV{ASCEND_CUSTOM_OPP_PATH}")
++  list(APPEND _FAISS_NPU_CUSTOM_OPP_HINTS ${_FAISS_NPU_CUSTOM_OPP_ENV})
++endif()
++# A prepared tree may still cache the library name used by an older package.
++if(FAISS_NPU_CUSTOM_OPAPI_LIBRARY AND
++   (NOT FAISS_NPU_CUSTOM_OPAPI_LIBRARY MATCHES "/libfaiss_npu_opapi\\.so$" OR
++    NOT EXISTS "${FAISS_NPU_CUSTOM_OPAPI_LIBRARY}"))
++  unset(FAISS_NPU_CUSTOM_OPAPI_LIBRARY CACHE)
++  unset(FAISS_NPU_CUSTOM_OPAPI_LIBRARY)
++endif()
++find_file(FAISS_NPU_CUSTOM_OPAPI_LIBRARY libfaiss_npu_opapi.so
++          HINTS ${_FAISS_NPU_CUSTOM_OPP_HINTS}
++          PATH_SUFFIXES op_api/lib vendors/faiss_npu_math/op_api/lib
++          NO_DEFAULT_PATH)
++if(NOT FAISS_NPU_CUSTOM_OPAPI_LIBRARY)
++  message(FATAL_ERROR
++          "WITH_FAISS_NPU requires libfaiss_npu_opapi.so from FAISS_NPU_CUSTOM_OPP_PATH or ASCEND_CUSTOM_OPP_PATH")
++endif()
++
++# Compile the Faiss-NPU runtime helpers against the existing Faiss core.
++# Knowhere owns Flat storage and dispatches the NPU distance and selection ops.
++set(_faiss_npu_flat_sources
++    NpuResources.cpp
++    StandardNpuResources.cpp
++    impl/IndexUtils.cpp
++    utils/DeviceUtils.cpp
++    utils/Float16.cpp
++    utils/NpuSocInfo.cpp
++    utils/StackDeviceMemory.cpp)
++list(TRANSFORM _faiss_npu_flat_sources PREPEND "${_faiss_npu_dir}/")
++target_sources(faiss PRIVATE ${_faiss_npu_flat_sources})
++target_include_directories(faiss BEFORE PUBLIC
++    "$<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/thirdparty/faiss>")
++target_include_directories(faiss PUBLIC
++    "$<BUILD_INTERFACE:${FAISS_NPU_SOURCE_DIR}>"
++    "$<BUILD_INTERFACE:${FAISS_NPU_ACL_INCLUDE_DIR}>")
++target_compile_features(faiss PRIVATE cxx_std_17)
++target_link_libraries(faiss PUBLIC
++    "${FAISS_NPU_ASCENDCL_LIBRARY}"
++    "${FAISS_NPU_NNOPBASE_LIBRARY}"
++    "${FAISS_NPU_OPAPI_LIBRARY}"
++    "${CMAKE_DL_LIBS}")
+diff --git a/conanfile.py b/conanfile.py
+index 456832f68c248d30aab9711ce46e986beb37f2c4..730b957659df18c62e25cdd1a169757ead0f490b 100644
+--- a/conanfile.py
++++ b/conanfile.py
+@@ -34,6 +34,7 @@ class KnowhereConan(ConanFile):
+         "with_coverage": [True, False],
+         "with_faiss_tests": [True, False],
+         "with_light": [True, False],
++        "with_faiss_npu": [True, False],
+     }
+     default_options = {
+         "shared": True,
+@@ -57,6 +58,7 @@ class KnowhereConan(ConanFile):
+         "with_faiss_tests": False,
+         "libcurl:with_ssl": False,
+         "with_light": False,
++        "with_faiss_npu": False,
+     }
+ 
+     exports_sources = (
+@@ -64,6 +66,7 @@ class KnowhereConan(ConanFile):
+         "thirdparty/*",
+         "tests/ut/*",
+         "include/*",
++        "cmake/*",
+         "CMakeLists.txt",
+         "*.cmake",
+         "conanfile.py",
+@@ -180,6 +183,16 @@ class KnowhereConan(ConanFile):
+         tc.variables["WITH_COVERAGE"] = self.options.with_coverage
+         tc.variables["WITH_FAISS_TESTS"] = self.options.with_faiss_tests
+         tc.variables["WITH_LIGHT"] = self.options.with_light
++        tc.variables["WITH_FAISS_NPU"] = self.options.with_faiss_npu
++        if self.options.with_faiss_npu:
++            faiss_npu_source_dir = os.environ.get("FAISS_NPU_SOURCE_DIR")
++            if not faiss_npu_source_dir:
++                raise ConanInvalidConfiguration(
++                    "with_faiss_npu=True requires FAISS_NPU_SOURCE_DIR"
++                )
++            tc.variables["FAISS_NPU_SOURCE_DIR"] = os.path.abspath(
++                faiss_npu_source_dir
++            )
+         tc.generate()
+ 
+         deps = CMakeDeps(self)
+@@ -206,6 +219,10 @@ class KnowhereConan(ConanFile):
+         self.cpp_info.set_property("pkg_config_name", "libknowhere")
+ 
+         self.cpp_info.components["libknowhere"].libs = ["knowhere"]
++        if self.options.with_faiss_npu:
++            self.cpp_info.components["libknowhere"].defines.append(
++                "KNOWHERE_WITH_FAISS_NPU=1"
++            )
+ 
+         self.cpp_info.components["libknowhere"].requires = [
+             "boost::program_options",
+diff --git a/include/knowhere/comp/index_param.h b/include/knowhere/comp/index_param.h
+index efde10afed6d368963ab5b0dcc927643cc720e01..5255c41d14b9b0012bd3ade8c4f4ec03c6d5266b 100644
+--- a/include/knowhere/comp/index_param.h
++++ b/include/knowhere/comp/index_param.h
+@@ -26,6 +26,7 @@ constexpr const char* INDEX_FAISS_BIN_IDMAP = "BIN_FLAT";
+ constexpr const char* INDEX_FAISS_BIN_IVFFLAT = "BIN_IVF_FLAT";
+ 
+ constexpr const char* INDEX_FAISS_IDMAP = "FLAT";
++constexpr const char* INDEX_ASCEND_FLAT = "ASCEND_FLAT";
+ constexpr const char* INDEX_FAISS_IVFFLAT = "IVF_FLAT";
+ constexpr const char* INDEX_FAISS_IVFFLAT_CC = "IVF_FLAT_CC";
+ constexpr const char* INDEX_FAISS_IVFPQ = "IVF_PQ";
+diff --git a/include/knowhere/index/index_table.h b/include/knowhere/index/index_table.h
+index fdce22a72ca68453c6ba7048e53514369aa9e401..5a354e275e3b968b6435c33fe8c66fb0fe44c08a 100644
+--- a/include/knowhere/index/index_table.h
++++ b/include/knowhere/index/index_table.h
+@@ -28,6 +28,10 @@ static std::set<std::pair<std::string, VecType>> legal_knowhere_index = {
+     {IndexEnum::INDEX_FAISS_IDMAP, VecType::VECTOR_BFLOAT16},
+     // {IndexEnum::INDEX_FAISS_IDMAP, VecType::VECTOR_INT8},
+ 
++#ifdef KNOWHERE_WITH_FAISS_NPU
++    {IndexEnum::INDEX_ASCEND_FLAT, VecType::VECTOR_FLOAT},
++#endif
++
+     {IndexEnum::INDEX_FAISS_IVFFLAT, VecType::VECTOR_FLOAT},
+     {IndexEnum::INDEX_FAISS_IVFFLAT, VecType::VECTOR_FLOAT16},
+     {IndexEnum::INDEX_FAISS_IVFFLAT, VecType::VECTOR_BFLOAT16},
+diff --git a/include/knowhere/utils.h b/include/knowhere/utils.h
+index b5dd4d259ec4d85cca38fb5d0064a1d7c281f727..eb7c44771be5dc564a6379cb5c6928d467ccd751 100644
+--- a/include/knowhere/utils.h
++++ b/include/knowhere/utils.h
+@@ -33,7 +33,11 @@ IsMetricType(const std::string& str, const knowhere::MetricType& metric_type) {
+ inline bool
+ IsFlatIndex(const knowhere::IndexType& index_type) {
+     static std::vector<knowhere::IndexType> flat_index_list = {
+-        IndexEnum::INDEX_FAISS_IDMAP, IndexEnum::INDEX_FAISS_GPU_IDMAP, IndexEnum::INDEX_GPU_BRUTEFORCE};
++        IndexEnum::INDEX_FAISS_IDMAP,
++#ifdef KNOWHERE_WITH_FAISS_NPU
++        IndexEnum::INDEX_ASCEND_FLAT,
++#endif
++        IndexEnum::INDEX_FAISS_GPU_IDMAP, IndexEnum::INDEX_GPU_BRUTEFORCE};
+     return std::find(flat_index_list.begin(), flat_index_list.end(), index_type) != flat_index_list.end();
+ }
+ 
+diff --git a/src/index/ascend/ascend_flat.cc b/src/index/ascend/ascend_flat.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..96dce0d286a67d70f046fe326031c06da13fa6d1
+--- /dev/null
++++ b/src/index/ascend/ascend_flat.cc
+@@ -0,0 +1,465 @@
++// Copyright (C) 2019-2023 Zilliz. All rights reserved.
++//
++// Licensed under the Apache License, Version 2.0 (the "License"); you may not use this file except in compliance
++// with the License. You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software distributed under the License is distributed on
++// an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the License for the
++// specific language governing permissions and limitations under the License.
++
++#include <faiss/IndexFlat.h>
++#include <faiss/index_io.h>
++#include <faiss/npu/StandardNpuResources.h>
++#include <faiss/npu/utils/DeviceUtils.h>
++
++#include <cstdint>
++#include <limits>
++#include <memory>
++#include <mutex>
++#include <optional>
++#include <stdexcept>
++#include <string>
++#include <type_traits>
++#include <utility>
++
++#include "common/metric.h"
++#include "index/ascend/ascend_flat_backend.h"
++#include "index/ascend/ascend_flat_config.h"
++#include "io/memory_io.h"
++#include "knowhere/bitsetview_idselector.h"
++#include "knowhere/feature.h"
++#include "knowhere/index/index_factory.h"
++#include "knowhere/log.h"
++
++namespace knowhere {
++namespace {
++
++constexpr const char* kMetricError = "ASCEND_FLAT supports only L2 and IP";
++
++std::optional<faiss::MetricType>
++ToFaissMetric(const std::string& metric_type) {
++    if (IsMetricType(metric_type, metric::L2)) {
++        return faiss::METRIC_L2;
++    }
++    if (IsMetricType(metric_type, metric::IP)) {
++        return faiss::METRIC_INNER_PRODUCT;
++    }
++    return std::nullopt;
++}
++
++bool
++IsSerializedTypeError(const char* what) {
++    if (what == nullptr) {
++        return false;
++    }
++    const std::string message(what);
++    return message.find("Index type") != std::string::npos || message.find("fourcc") != std::string::npos ||
++           message.find("not recognized") != std::string::npos;
++}
++
++}  // namespace
++
++template <typename DataType>
++class AscendFlatIndexNode : public IndexNode {
++ public:
++    AscendFlatIndexNode(const int32_t version, const Object& object) : IndexNode(version) {
++        static_assert(std::is_same_v<DataType, fp32>, "AscendFlatIndexNode only supports fp32");
++        (void)object;
++    }
++
++    Status
++    Build(const DataSetPtr dataset, std::shared_ptr<Config> cfg, bool use_knowhere_build_pool) override {
++        (void)use_knowhere_build_pool;
++        std::lock_guard<std::mutex> lock(mutex_);
++        if (dataset == nullptr || cfg == nullptr) {
++            return Status::invalid_args;
++        }
++
++        const auto& ascend_cfg = static_cast<const AscendFlatConfig&>(*cfg);
++        const auto metric = ToFaissMetric(ascend_cfg.metric_type.value_or(""));
++        if (!metric.has_value()) {
++            LOG_KNOWHERE_ERROR_ << kMetricError;
++            return Status::invalid_metric_type;
++        }
++        if (dataset->GetRows() < 0 || (dataset->GetRows() > 0 && dataset->GetTensor() == nullptr)) {
++            return Status::invalid_args;
++        }
++
++        auto candidate_or = MakeState(dataset->GetDim(), metric.value(), ascend_cfg.gpu_id.value_or(0));
++        if (!candidate_or.has_value()) {
++            LOG_KNOWHERE_ERROR_ << "ASCEND_FLAT Build state creation failed: " << candidate_or.what();
++            return candidate_or.error();
++        }
++
++        auto candidate = std::move(candidate_or.value());
++        try {
++            candidate->index->Add(dataset->GetRows(), static_cast<const float*>(dataset->GetTensor()));
++            state_ = std::move(candidate);
++            return Status::success;
++        } catch (const std::exception& e) {
++            LOG_KNOWHERE_WARNING_ << "ASCEND_FLAT Build failed: " << e.what();
++            return Status::faiss_inner_error;
++        }
++    }
++
++    Status
++    Train(const DataSetPtr dataset, std::shared_ptr<Config> cfg, bool use_knowhere_build_pool) override {
++        (void)use_knowhere_build_pool;
++        std::lock_guard<std::mutex> lock(mutex_);
++        if (dataset == nullptr || cfg == nullptr) {
++            return Status::invalid_args;
++        }
++
++        const auto& ascend_cfg = static_cast<const AscendFlatConfig&>(*cfg);
++        const auto metric = ToFaissMetric(ascend_cfg.metric_type.value_or(""));
++        if (!metric.has_value()) {
++            LOG_KNOWHERE_ERROR_ << kMetricError;
++            return Status::invalid_metric_type;
++        }
++        if (dataset->GetRows() < 0) {
++            return Status::invalid_args;
++        }
++
++        auto candidate_or = MakeState(dataset->GetDim(), metric.value(), ascend_cfg.gpu_id.value_or(0));
++        if (!candidate_or.has_value()) {
++            LOG_KNOWHERE_ERROR_ << "ASCEND_FLAT Train state creation failed: " << candidate_or.what();
++            return candidate_or.error();
++        }
++        state_ = std::move(candidate_or.value());
++        return Status::success;
++    }
++
++    Status
++    Add(const DataSetPtr dataset, std::shared_ptr<Config> cfg, bool use_knowhere_build_pool) override {
++        (void)cfg;
++        (void)use_knowhere_build_pool;
++        std::lock_guard<std::mutex> lock(mutex_);
++        if (state_ == nullptr || state_->index == nullptr) {
++            return Status::empty_index;
++        }
++        if (dataset == nullptr || dataset->GetRows() < 0 || dataset->GetDim() != state_->index->Dim() ||
++            (dataset->GetRows() > 0 && dataset->GetTensor() == nullptr)) {
++            return Status::invalid_args;
++        }
++
++        try {
++            state_->index->Add(dataset->GetRows(), static_cast<const float*>(dataset->GetTensor()));
++            return Status::success;
++        } catch (const std::exception& e) {
++            LOG_KNOWHERE_WARNING_ << "ASCEND_FLAT Add failed: " << e.what();
++            return Status::faiss_inner_error;
++        }
++    }
++
++    expected<DataSetPtr>
++    Search(const DataSetPtr dataset, std::unique_ptr<Config> cfg, const BitsetView& bitset) const override {
++        std::lock_guard<std::mutex> lock(mutex_);
++        if (state_ == nullptr || state_->index->Count() == 0) {
++            LOG_KNOWHERE_WARNING_ << "ASCEND_FLAT search on empty index";
++            return expected<DataSetPtr>::Err(Status::empty_index, "index not loaded");
++        }
++        if (dataset == nullptr || cfg == nullptr) {
++            return expected<DataSetPtr>::Err(Status::invalid_args, "ASCEND_FLAT search requires dataset and config");
++        }
++
++        const auto& ascend_cfg = static_cast<const AscendFlatConfig&>(*cfg);
++        const auto requested_metric = ToFaissMetric(ascend_cfg.metric_type.value_or(""));
++        const int64_t nq = dataset->GetRows();
++        const int64_t dim = dataset->GetDim();
++        const int64_t k = ascend_cfg.k.value_or(0);
++        if (!requested_metric.has_value() || requested_metric.value() != state_->index->Metric()) {
++            return expected<DataSetPtr>::Err(Status::invalid_metric_type,
++                                             "ASCEND_FLAT search metric does not match the built index");
++        }
++        if (nq < 0 || dim != state_->index->Dim() || k <= 0 || k > std::numeric_limits<int>::max() ||
++            (nq > 0 && dataset->GetTensor() == nullptr)) {
++            return expected<DataSetPtr>::Err(Status::invalid_args, "invalid ASCEND_FLAT search dataset or k");
++        }
++        if (static_cast<uint64_t>(nq) > std::numeric_limits<size_t>::max() / static_cast<size_t>(k)) {
++            return expected<DataSetPtr>::Err(Status::arithmetic_overflow, "ASCEND_FLAT search result is too large");
++        }
++
++        std::unique_ptr<int64_t[]> ids;
++        std::unique_ptr<float[]> distances;
++        try {
++            const size_t result_count = static_cast<size_t>(nq) * static_cast<size_t>(k);
++            ids = std::make_unique<int64_t[]>(result_count);
++            distances = std::make_unique<float[]>(result_count);
++
++            BitsetViewIDSelector id_selector(bitset);
++            state_->index->Search(nq, static_cast<const float*>(dataset->GetTensor()), static_cast<int>(k),
++                                  distances.get(), ids.get(), bitset.empty() ? nullptr : &id_selector);
++        } catch (const std::exception& e) {
++            LOG_KNOWHERE_WARNING_ << "ASCEND_FLAT Search failed: " << e.what();
++            return expected<DataSetPtr>::Err(Status::faiss_inner_error, e.what());
++        }
++
++        return GenResultDataSet(nq, k, std::move(ids), std::move(distances));
++    }
++
++    expected<DataSetPtr>
++    RangeSearch(const DataSetPtr dataset, std::unique_ptr<Config> cfg, const BitsetView& bitset) const override {
++        (void)dataset;
++        (void)cfg;
++        (void)bitset;
++        return expected<DataSetPtr>::Err(Status::not_implemented, "ASCEND_FLAT RangeSearch not implemented");
++    }
++
++    expected<DataSetPtr>
++    GetVectorByIds(const DataSetPtr dataset) const override {
++        std::lock_guard<std::mutex> lock(mutex_);
++        if (state_ == nullptr || state_->index->Count() == 0) {
++            return expected<DataSetPtr>::Err(Status::empty_index, "index not loaded");
++        }
++        if (dataset == nullptr) {
++            return expected<DataSetPtr>::Err(Status::invalid_args, "ASCEND_FLAT GetVectorByIds requires a dataset");
++        }
++
++        const int64_t rows = dataset->GetRows();
++        const int64_t dim = state_->index->Dim();
++        const int64_t count = state_->index->Count();
++        const int64_t* ids = dataset->GetIds();
++        if (rows < 0 || (rows > 0 && ids == nullptr)) {
++            return expected<DataSetPtr>::Err(Status::invalid_args, "invalid ASCEND_FLAT vector id dataset");
++        }
++        for (int64_t i = 0; i < rows; ++i) {
++            if (ids[i] < 0 || ids[i] >= count) {
++                return expected<DataSetPtr>::Err(Status::invalid_args, "ASCEND_FLAT vector id out of range");
++            }
++        }
++        if (static_cast<uint64_t>(rows) > std::numeric_limits<size_t>::max() / static_cast<size_t>(dim)) {
++            return expected<DataSetPtr>::Err(Status::arithmetic_overflow, "ASCEND_FLAT reconstruction is too large");
++        }
++
++        std::unique_ptr<float[]> data;
++        try {
++            data = std::make_unique<float[]>(static_cast<size_t>(rows) * static_cast<size_t>(dim));
++            state_->index->ReconstructBatch(rows, ids, data.get());
++        } catch (const std::exception& e) {
++            LOG_KNOWHERE_WARNING_ << "ASCEND_FLAT GetVectorByIds failed: " << e.what();
++            return expected<DataSetPtr>::Err(Status::faiss_inner_error, e.what());
++        }
++        return GenResultDataSet(rows, dim, std::move(data));
++    }
++
++    bool
++    HasRawData(const std::string& metric_type) const override {
++        (void)metric_type;
++        std::lock_guard<std::mutex> lock(mutex_);
++        return false;
++    }
++
++    static bool
++    StaticHasRawData(const knowhere::BaseConfig& config, const IndexVersion& version) {
++        (void)config;
++        (void)version;
++        return false;
++    }
++
++    expected<DataSetPtr>
++    GetIndexMeta(std::unique_ptr<Config> cfg) const override {
++        (void)cfg;
++        return expected<DataSetPtr>::Err(Status::not_implemented, "ASCEND_FLAT GetIndexMeta not implemented");
++    }
++
++    Status
++    Serialize(BinarySet& binset) const override {
++        std::lock_guard<std::mutex> lock(mutex_);
++        if (state_ == nullptr || state_->index->Count() == 0) {
++            LOG_KNOWHERE_WARNING_ << "ASCEND_FLAT serialization on empty index";
++            return Status::empty_index;
++        }
++
++        try {
++            // Keep the existing serialized IndexFlat layout. This host object
++            // carries bytes only. Query and ingest use the NPU Flat backend.
++            faiss::IndexFlat cpu_index(state_->index->Dim(), state_->index->Metric(), false);
++            cpu_index.ntotal = state_->index->Count();
++            if (static_cast<uint64_t>(cpu_index.ntotal) > std::numeric_limits<size_t>::max() / cpu_index.code_size) {
++                throw std::overflow_error("ASCEND_FLAT serialized index is too large");
++            }
++            cpu_index.codes.resize(static_cast<size_t>(cpu_index.ntotal) * cpu_index.code_size);
++            state_->index->Reconstruct(cpu_index.get_xb());
++            MemoryIOWriter writer;
++            faiss::write_index(&cpu_index, &writer);
++            if (writer.tellg() > static_cast<size_t>(std::numeric_limits<int64_t>::max())) {
++                throw std::overflow_error("ASCEND_FLAT serialized index is too large");
++            }
++            std::shared_ptr<uint8_t[]> data(writer.data());
++            binset.Append(Type(), std::move(data), static_cast<int64_t>(writer.tellg()));
++            return Status::success;
++        } catch (const std::exception& e) {
++            LOG_KNOWHERE_WARNING_ << "ASCEND_FLAT Serialize failed: " << e.what();
++            return Status::faiss_inner_error;
++        }
++    }
++
++    Status
++    Deserialize(const BinarySet& binset, std::shared_ptr<Config> cfg) override {
++        std::lock_guard<std::mutex> lock(mutex_);
++        const auto binary = binset.GetByName(Type());
++        if (binary == nullptr || binary->data == nullptr || binary->size <= 0) {
++            LOG_KNOWHERE_ERROR_ << "Invalid ASCEND_FLAT binary set.";
++            return Status::invalid_binary_set;
++        }
++        if (cfg == nullptr) {
++            LOG_KNOWHERE_ERROR_ << "Invalid ASCEND_FLAT deserialize config.";
++            return Status::invalid_args;
++        }
++
++        std::unique_ptr<faiss::Index> cpu_index;
++        try {
++            MemoryIOReader reader(binary->data.get(), static_cast<size_t>(binary->size));
++            cpu_index.reset(faiss::read_index(&reader));
++        } catch (const std::exception& e) {
++            const auto status =
++                IsSerializedTypeError(e.what()) ? Status::invalid_serialized_index_type : Status::invalid_binary_set;
++            LOG_KNOWHERE_WARNING_ << "ASCEND_FLAT Deserialize read failed: " << e.what();
++            return status;
++        }
++        if (cpu_index == nullptr) {
++            return Status::invalid_binary_set;
++        }
++
++        auto* cpu_flat = dynamic_cast<faiss::IndexFlat*>(cpu_index.get());
++        if (cpu_flat == nullptr) {
++            LOG_KNOWHERE_WARNING_ << "ASCEND_FLAT Deserialize requires a serialized faiss::IndexFlat";
++            return Status::invalid_serialized_index_type;
++        }
++        if ((cpu_flat->metric_type != faiss::METRIC_L2 && cpu_flat->metric_type != faiss::METRIC_INNER_PRODUCT) ||
++            cpu_flat->is_cosine) {
++            LOG_KNOWHERE_WARNING_ << "ASCEND_FLAT Deserialize accepts only non-cosine L2 and IP IndexFlat";
++            return Status::invalid_serialized_index_type;
++        }
++
++        const auto& ascend_cfg = static_cast<const AscendFlatConfig&>(*cfg);
++        const auto requested_metric = ToFaissMetric(ascend_cfg.metric_type.value_or(""));
++        if (!requested_metric.has_value() || requested_metric.value() != cpu_flat->metric_type) {
++            LOG_KNOWHERE_WARNING_ << "ASCEND_FLAT Deserialize metric does not match the serialized index";
++            return Status::invalid_metric_type;
++        }
++        auto candidate_or = MakeState(cpu_flat->d, cpu_flat->metric_type, ascend_cfg.gpu_id.value_or(0));
++        if (!candidate_or.has_value()) {
++            LOG_KNOWHERE_ERROR_ << "ASCEND_FLAT Deserialize state creation failed: " << candidate_or.what();
++            return candidate_or.error();
++        }
++
++        auto candidate = std::move(candidate_or.value());
++        try {
++            if (cpu_flat->ntotal > 0 && !cpu_flat->is_trained) {
++                throw std::invalid_argument("serialized ASCEND_FLAT index is not trained");
++            }
++            candidate->index->Add(cpu_flat->ntotal, cpu_flat->get_xb());
++            state_ = std::move(candidate);
++            return Status::success;
++        } catch (const std::exception& e) {
++            LOG_KNOWHERE_WARNING_ << "ASCEND_FLAT Deserialize copy failed: " << e.what();
++            return Status::faiss_inner_error;
++        }
++    }
++
++    Status
++    DeserializeFromFile(const std::string& filename, std::shared_ptr<Config> cfg) override {
++        (void)filename;
++        (void)cfg;
++        LOG_KNOWHERE_WARNING_ << "ASCEND_FLAT DeserializeFromFile not implemented";
++        return Status::not_implemented;
++    }
++
++    static std::unique_ptr<BaseConfig>
++    StaticCreateConfig() {
++        return std::make_unique<AscendFlatConfig>();
++    }
++
++    std::unique_ptr<BaseConfig>
++    CreateConfig() const override {
++        return StaticCreateConfig();
++    }
++
++    int64_t
++    Dim() const override {
++        std::lock_guard<std::mutex> lock(mutex_);
++        return state_ == nullptr ? 0 : state_->index->Dim();
++    }
++
++    int64_t
++    Size() const override {
++        std::lock_guard<std::mutex> lock(mutex_);
++        return state_ == nullptr ? 0 : state_->index->Size();
++    }
++
++    int64_t
++    Count() const override {
++        std::lock_guard<std::mutex> lock(mutex_);
++        return state_ == nullptr ? 0 : state_->index->Count();
++    }
++
++    std::string
++    Type() const override {
++        return knowhere::IndexEnum::INDEX_ASCEND_FLAT;
++    }
++
++ private:
++    struct State {
++        State(int device, std::shared_ptr<faiss::npu::NpuResources> resources, std::unique_ptr<AscendFlatBackend> index)
++            : device(device), resources(std::move(resources)), index(std::move(index)) {
++        }
++
++        ~State() noexcept {
++            try {
++                faiss::npu::DeviceScope scope(device);
++                index.reset();
++                resources.reset();
++            } catch (const std::exception& e) {
++                LOG_KNOWHERE_WARNING_ << "ASCEND_FLAT state teardown failed: " << e.what();
++            } catch (...) {
++                LOG_KNOWHERE_WARNING_ << "ASCEND_FLAT state teardown failed with an unknown exception";
++            }
++        }
++
++        int device;
++        std::shared_ptr<faiss::npu::NpuResources> resources;
++        std::unique_ptr<AscendFlatBackend> index;
++    };
++
++    static expected<std::unique_ptr<State>>
++    MakeState(int64_t dim, faiss::MetricType metric, int device) {
++        if (dim <= 0 || dim > std::numeric_limits<int>::max()) {
++            return expected<std::unique_ptr<State>>::Err(Status::invalid_args, "invalid ASCEND_FLAT dimension");
++        }
++        if (device < 0) {
++            return expected<std::unique_ptr<State>>::Err(Status::invalid_args, "ASCEND_FLAT device id is negative");
++        }
++
++        try {
++            faiss::npu::StandardNpuResources provider;
++            auto resources = provider.getResources();
++            const int device_count = faiss::npu::getNumDevices();
++            if (device_count <= 0) {
++                return expected<std::unique_ptr<State>>::Err(Status::faiss_inner_error,
++                                                             "ASCEND_FLAT NPU unavailable: no NPU devices");
++            }
++            if (device >= device_count) {
++                return expected<std::unique_ptr<State>>::Err(Status::invalid_args,
++                                                             "ASCEND_FLAT device id is out of range");
++            }
++
++            faiss::npu::DeviceScope scope(device);
++            auto index = std::make_unique<AscendFlatBackend>(resources.get(), device, static_cast<int>(dim), metric);
++            LOG_KNOWHERE_INFO_ << "ASCEND_FLAT backend=faiss-npu device=" << device;
++            auto state = std::make_unique<State>(device, std::move(resources), std::move(index));
++            return expected<std::unique_ptr<State>>(std::move(state));
++        } catch (const std::exception& e) {
++            return expected<std::unique_ptr<State>>::Err(Status::faiss_inner_error, e.what());
++        }
++    }
++
++    mutable std::mutex mutex_;
++    std::unique_ptr<State> state_;
++};
++
++KNOWHERE_SIMPLE_REGISTER_GLOBAL(ASCEND_FLAT, AscendFlatIndexNode, fp32, feature::FLOAT32);
++
++}  // namespace knowhere
+diff --git a/src/index/ascend/ascend_flat_backend.cc b/src/index/ascend/ascend_flat_backend.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..0cc7341e1998232115328ffdcbd990d59c9ba7c5
+--- /dev/null
++++ b/src/index/ascend/ascend_flat_backend.cc
+@@ -0,0 +1,719 @@
++// Copyright (C) 2019-2023 Zilliz. All rights reserved.
++//
++// Licensed under the Apache License, Version 2.0 (the "License"); you may not use this file except in compliance
++// with the License. You may obtain a copy of the License at
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software distributed under the License is distributed on
++// an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the License for the
++// specific language governing permissions and limitations under the License.
++
++#include "index/ascend/ascend_flat_backend.h"
++
++#include <aclnnop/aclnn_add.h>
++#include <aclnnop/aclnn_cat.h>
++#include <aclnnop/aclnn_gather.h>
++#include <aclnnop/aclnn_index_select.h>
++#include <aclnnop/aclnn_mm.h>
++#include <aclnnop/aclnn_sub.h>
++#include <aclnnop/aclnn_topk.h>
++#include <faiss/impl/IDSelector.h>
++#include <faiss/npu/NpuResources.h>
++#include <faiss/npu/impl/IndexUtils.h>
++#include <faiss/npu/utils/Float16.h>
++#include <faiss/npu/utils/NpuSocInfo.h>
++
++#include <algorithm>
++#include <array>
++#include <cstddef>
++#include <cstdint>
++#include <limits>
++#include <stdexcept>
++#include <string>
++#include <utility>
++#include <vector>
++
++namespace knowhere {
++namespace {
++
++using faiss::idx_t;
++constexpr idx_t kRowAlignment = 64;
++constexpr idx_t kSmallDatabase = 8192;
++constexpr idx_t kMaxDatabaseBlock = 131072;
++constexpr idx_t kQueryBlock = 32;
++constexpr idx_t kScoreTileElements = 1024 * 1024;
++constexpr idx_t kCoreFlagWidth = 16;
++constexpr idx_t kL2MaxDimension = 64 * std::numeric_limits<uint8_t>::max();
++constexpr size_t kStagingBytes = 4 * 1024 * 1024;
++constexpr size_t kScratchAlignment = 512;
++
++void
++CheckAcl(int status, const char* operation, const char* stage = "") {
++    if (status != ACL_SUCCESS) {
++        throw std::runtime_error(std::string("ASCEND_FLAT ") + operation + stage + " failed with ACL status " +
++                                 std::to_string(status));
++    }
++}
++
++idx_t
++RoundUp(idx_t size, idx_t alignment) {
++    return (size + alignment - 1) / alignment * alignment;
++}
++
++void
++Copy(void* dst, const void* src, size_t bytes, aclrtMemcpyKind kind) {
++    CheckAcl(faiss::npu::aclrtMemcpyChunked(dst, bytes, src, bytes, kind), "memory copy");
++}
++
++struct FreeDeviceMemory {
++    void
++    operator()(void* ptr) const noexcept {
++        aclrtFree(ptr);
++    }
++};
++
++using DeviceMemory = std::unique_ptr<void, FreeDeviceMemory>;
++
++DeviceMemory
++Allocate(size_t bytes) {
++    void* memory = nullptr;
++    CheckAcl(aclrtMalloc(&memory, bytes, ACL_MEM_MALLOC_NORMAL_ONLY), "device allocation");
++    return DeviceMemory(memory);
++}
++
++faiss::npu::NpuMemoryReservation
++AllocateTemporary(faiss::npu::NpuResources& resources, int device, aclrtStream stream, uint64_t bytes) {
++    // Leave space for manual pointer alignment and the resource pool's own size rounding.
++    if (bytes > static_cast<size_t>(std::numeric_limits<std::ptrdiff_t>::max()) - 2 * kScratchAlignment) {
++        throw std::overflow_error("ASCEND_FLAT temporary allocation is too large");
++    }
++    auto memory = resources.allocMemoryHandle({faiss::npu::AllocType::Other, device, faiss::npu::MemorySpace::Temporary,
++                                               stream, static_cast<size_t>(bytes) + kScratchAlignment - 1});
++    if (!memory.get()) {
++        throw std::runtime_error("ASCEND_FLAT could not allocate temporary device memory");
++    }
++    return memory;
++}
++
++uint8_t*
++AlignScratch(void* memory) {
++    const auto address = reinterpret_cast<uintptr_t>(memory);
++    const auto offset = (kScratchAlignment - (address & (kScratchAlignment - 1))) & (kScratchAlignment - 1);
++    return static_cast<uint8_t*>(memory) + offset;
++}
++
++// The API sees FP32 buffers, but the input values retain the previous FP16
++// round-trip so existing IndexFlat payloads reconstruct to the same values.
++std::vector<float>
++PrepareVectors(const float* vectors, idx_t rows, int dim, idx_t stride) {
++    std::vector<faiss::npu::Half> half(static_cast<size_t>(rows) * dim);
++    faiss::npu::floatToHalfArray(half.data(), vectors, half.size());
++    std::vector<float> result(static_cast<size_t>(rows) * stride);
++    if (stride == dim) {
++        faiss::npu::halfToFloatArray(result.data(), half.data(), half.size());
++    } else {
++        for (idx_t row = 0; row < rows; ++row) {
++            faiss::npu::halfToFloatArray(result.data() + row * stride, half.data() + row * dim, dim);
++        }
++    }
++    return result;
++}
++
++float
++SquaredNorm(const float* vector, int dim) {
++    double norm = 0;
++    for (int i = 0; i < dim; ++i) {
++        const double value = vector[i];
++        norm += value * value;
++    }
++    return static_cast<float>(norm);
++}
++
++using Tensor = std::unique_ptr<aclTensor, decltype(&aclDestroyTensor)>;
++using TensorList = std::unique_ptr<aclTensorList, decltype(&aclDestroyTensorList)>;
++using Scalar = std::unique_ptr<aclScalar, decltype(&aclDestroyScalar)>;
++
++Tensor
++MakeTensor(void* data, aclDataType type, int64_t rank, const int64_t* view, const int64_t* storage,
++           const int64_t* strides) {
++    Tensor tensor(aclCreateTensor(view, rank, type, strides, 0, ACL_FORMAT_ND, storage, rank, data), aclDestroyTensor);
++    if (!tensor) {
++        throw std::runtime_error("ASCEND_FLAT failed to create an ACL tensor descriptor");
++    }
++    return tensor;
++}
++
++Tensor
++MakeTensor(void* data, aclDataType type, idx_t rows, idx_t columns = 0, bool broadcast = false) {
++    const int64_t rank = columns == 0 ? 1 : 2;
++    const int64_t view[] = {rows, columns};
++    const int64_t storage[] = {broadcast ? 1 : rows, columns};
++    const int64_t strides[] = {rank == 1 ? 1 : (broadcast ? 0 : columns), 1};
++    return MakeTensor(data, type, rank, view, storage, strides);
++}
++
++// Commands on the same stream share one workspace. Keep descriptors and
++// their buffers alive until completion, including during exception unwinding.
++class StreamWork {
++ public:
++    StreamWork(faiss::npu::NpuResources& resources, int device, aclrtStream stream)
++        : resources_(resources), device_(device), stream_(stream) {
++    }
++
++    ~StreamWork() {
++        if (pending_) {
++            aclrtSynchronizeStream(stream_);
++        }
++    }
++
++    aclTensor*
++    View(void* data, aclDataType type, idx_t rows, idx_t columns = 0, bool broadcast = false) {
++        return tensors_.emplace_back(MakeTensor(data, type, rows, columns, broadcast)).get();
++    }
++
++    aclTensor*
++    TransposedFloatMatrix(float* data, idx_t rows, idx_t columns) {
++        const int64_t view[] = {columns, rows};
++        const int64_t storage[] = {rows, columns};
++        const int64_t strides[] = {1, columns};
++        return tensors_.emplace_back(MakeTensor(data, ACL_FLOAT, 2, view, storage, strides)).get();
++    }
++
++    const aclScalar*
++    FloatScalar(float value) {
++        Scalar scalar(aclCreateScalar(&value, ACL_FLOAT), aclDestroyScalar);
++        if (!scalar) {
++            throw std::runtime_error("ASCEND_FLAT failed to create an ACL scalar descriptor");
++        }
++        return scalars_.emplace_back(std::move(scalar)).get();
++    }
++
++    void
++    Concatenate(Tensor first, Tensor second, aclTensor* output) {
++        const aclTensor* inputs[] = {first.get(), second.get()};
++        TensorList list(aclCreateTensorList(inputs, 2), aclDestroyTensorList);
++        if (!list) {
++            throw std::runtime_error("ASCEND_FLAT failed to create an ACL tensor list");
++        }
++        // aclDestroyTensorList also destroys its member descriptors.
++        first.release();
++        second.release();
++        const auto* tensors = lists_.emplace_back(std::move(list)).get();
++        Run("aclnnCat", aclnnCatGetWorkspaceSize, aclnnCat, tensors, 1, output);
++    }
++
++    void
++    FinishBlock() {
++        Wait();
++        lists_.clear();
++        tensors_.clear();
++        scalars_.clear();
++    }
++
++    template <typename Prepare, typename Execute, typename... Args>
++    void
++    Run(const char* operation, Prepare prepare, Execute execute, Args... args) {
++        aclOpExecutor* executor = nullptr;
++        uint64_t bytes = 0;
++        CheckAcl(prepare(args..., &bytes, &executor), operation, " workspace query");
++        // The execute call takes ownership. Retain a deleter until that call
++        // for failures while waiting or reserving workspace.
++        std::unique_ptr<aclOpExecutor, decltype(&aclDestroyAclOpExecutor)> prepared(executor, aclDestroyAclOpExecutor);
++        if (bytes > capacity_) {
++            Wait();
++            // Release the old top reservation before acquiring its replacement.
++            workspace_.release();
++            workspace_ = AllocateTemporary(resources_, device_, stream_, bytes);
++            capacity_ = bytes;
++        }
++        pending_ = true;
++        CheckAcl(execute(bytes == 0 ? nullptr : AlignScratch(workspace_.get()), bytes, prepared.release(), stream_),
++                 operation);
++    }
++
++ private:
++    void
++    Wait() {
++        if (pending_) {
++            CheckAcl(aclrtSynchronizeStream(stream_), "stream synchronization");
++            pending_ = false;
++        }
++    }
++
++    faiss::npu::NpuResources& resources_;
++    int device_;
++    aclrtStream stream_;
++    bool pending_ = false;
++    size_t capacity_ = 0;
++    faiss::npu::NpuMemoryReservation workspace_;
++    std::vector<Tensor> tensors_;
++    std::vector<TensorList> lists_;
++    std::vector<Scalar> scalars_;
++};
++
++using DistancePrepare = aclnnStatus (*)(const aclTensor*, const aclTensor*, const aclTensor*, int64_t, aclTensor*,
++                                        aclTensor*, aclTensor*, uint64_t*, aclOpExecutor**);
++using DistanceExecute = aclnnStatus (*)(void*, uint64_t, aclOpExecutor*, aclrtStream);
++
++template <typename Function>
++Function
++LoadDistanceApi(const char* name) {
++    const auto function = faiss::npu::getOpApiFunc<Function>(name);
++    if (!function) {
++        throw std::runtime_error(std::string("ASCEND_FLAT cannot load ") + name +
++                                 " from the Faiss-NPU operator package");
++    }
++    return function;
++}
++
++void
++RunDistance(StreamWork& work, const aclTensor* queries, const aclTensor* vectors, const aclTensor* norms, bool ip,
++            aclTensor* scores, aclTensor* extrema, aclTensor* flags) {
++    static const auto prepare = LoadDistanceApi<DistancePrepare>("aclnnFaissDistFlatExtremaFp32GetWorkspaceSize");
++    static const auto execute = LoadDistanceApi<DistanceExecute>("aclnnFaissDistFlatExtremaFp32");
++    work.Run("aclnnFaissDistFlatExtremaFp32", prepare, execute, queries, vectors, norms, ip ? 0 : 1, scores, extrema,
++             flags);
++}
++
++struct Candidates {
++    void* scores = nullptr;
++    void* ids = nullptr;
++};
++
++// The largest score tile and the candidate buffers depend on block sizes and
++// k only. The buffers are reused for every database block and query batch.
++class SearchScratch {
++    // StreamWork finishes pending operations and releases workspace before the
++    // earlier scratch reservation is returned to the temporary pool.
++    faiss::npu::NpuMemoryReservation buffer_;
++
++ public:
++    SearchScratch(idx_t query_rows, idx_t database_rows, idx_t stride, int k, int64_t cores, bool batch_l2,
++                  faiss::npu::NpuResources& resources, int device, aclrtStream stream)
++        : work(resources, device, stream) {
++        const size_t score_elements = query_rows * database_rows;
++        const size_t candidate_elements = query_rows * k;
++        const std::pair<void**, size_t> buffers[] = {
++            {&queries, query_rows * stride * sizeof(float)},
++            {&query_norms, batch_l2 ? query_rows * sizeof(float) : 0},
++            {&scores, score_elements * sizeof(float)},
++            {&eligible_scores, score_elements * sizeof(float)},
++            {&extrema, score_elements / kRowAlignment * 2 * sizeof(float)},
++            {&flags, cores * kCoreFlagWidth * sizeof(uint16_t)},
++            {&offsets, database_rows * sizeof(idx_t)},
++            {&labels, database_rows * sizeof(idx_t)},
++            {&ranks, candidate_elements * sizeof(idx_t)},
++            {&current.scores, candidate_elements * sizeof(float)},
++            {&current.ids, candidate_elements * sizeof(idx_t)},
++            {&best.scores, candidate_elements * sizeof(float)},
++            {&best.ids, candidate_elements * sizeof(idx_t)},
++            {&merged.scores, candidate_elements * 2 * sizeof(float)},
++            {&merged.ids, candidate_elements * 2 * sizeof(idx_t)},
++        };
++        size_t total = 0;
++        for (const auto& entry : buffers) {
++            total += RoundUp(entry.second, kScratchAlignment);
++        }
++        buffer_ = AllocateTemporary(resources, device, stream, total);
++        auto* cursor = AlignScratch(buffer_.get());
++        for (const auto& [pointer, bytes] : buffers) {
++            *pointer = bytes > 0 ? cursor : nullptr;
++            cursor += RoundUp(bytes, kScratchAlignment);
++        }
++    }
++
++    void* queries;
++    void* query_norms;
++    void* scores;
++    void* eligible_scores;
++    void* extrema;
++    void* flags;
++    void* offsets;
++    void* labels;
++    void* ranks;
++    Candidates current;
++    Candidates best;
++    Candidates merged;
++    StreamWork work;
++};
++
++void
++ScoreSingleQuery(SearchScratch& scratch, float* vectors, float* norms, idx_t rows, idx_t stride, bool ip,
++                 float query_norm) {
++    auto& work = scratch.work;
++    auto* base = work.View(vectors, ACL_FLOAT, rows, stride);
++    auto* query = work.View(scratch.queries, ACL_FLOAT, stride, 1);
++    void* dot_data = ip ? scratch.scores : scratch.eligible_scores;
++    auto* dot_column = work.View(dot_data, ACL_FLOAT, rows, 1);
++    constexpr int8_t keep_dtype = 0;
++    work.Run("aclnnMm", aclnnMmGetWorkspaceSize, aclnnMm, base, query, dot_column, keep_dtype);
++
++    if (!ip) {
++        auto* dots = work.View(dot_data, ACL_FLOAT, rows);
++        auto* base_norms = work.View(norms, ACL_FLOAT, rows);
++        auto* scores = work.View(scratch.scores, ACL_FLOAT, rows);
++        const auto* one = work.FloatScalar(1.0f);
++        const auto* norm = work.FloatScalar(query_norm);
++        // Preserve the existing L2 score assembly order.
++        work.Run("aclnnAdds", aclnnAddsGetWorkspaceSize, aclnnAdds, base_norms, norm, one, scores);
++        work.Run("aclnnInplaceSub", aclnnInplaceSubGetWorkspaceSize, aclnnInplaceSub, scores, dots, one);
++        work.Run("aclnnInplaceSub", aclnnInplaceSubGetWorkspaceSize, aclnnInplaceSub, scores, dots, one);
++    }
++}
++
++void
++ScoreQueryBatch(SearchScratch& scratch, float* vectors, float* norms, idx_t batch, idx_t rows, idx_t stride, bool ip) {
++    auto& work = scratch.work;
++    auto* queries = work.View(scratch.queries, ACL_FLOAT, batch, stride);
++    auto* base_transposed = work.TransposedFloatMatrix(vectors, rows, stride);
++    void* dot_data = ip ? scratch.scores : scratch.eligible_scores;
++    auto* dots = work.View(dot_data, ACL_FLOAT, batch, rows);
++    constexpr int8_t keep_dtype = 0;
++    work.Run("aclnnMm", aclnnMmGetWorkspaceSize, aclnnMm, queries, base_transposed, dots, keep_dtype);
++
++    if (!ip) {
++        auto* base_norms = work.View(norms, ACL_FLOAT, 1, rows);
++        auto* query_norms = work.View(scratch.query_norms, ACL_FLOAT, batch, 1);
++        auto* scores = work.View(scratch.scores, ACL_FLOAT, batch, rows);
++        const auto* one = work.FloatScalar(1.0f);
++        work.Run("aclnnAdd", aclnnAddGetWorkspaceSize, aclnnAdd, query_norms, base_norms, one, scores);
++        work.Run("aclnnInplaceSub", aclnnInplaceSubGetWorkspaceSize, aclnnInplaceSub, scores, dots, one);
++        work.Run("aclnnInplaceSub", aclnnInplaceSubGetWorkspaceSize, aclnnInplaceSub, scores, dots, one);
++    }
++}
++
++void
++SelectBlock(SearchScratch& scratch, idx_t queries, idx_t block_rows, idx_t eligible_rows, idx_t retain, bool ip,
++            bool identity_labels) {
++    auto& work = scratch.work;
++    auto* source = work.View(scratch.scores, ACL_FLOAT, queries, block_rows);
++    if (block_rows != eligible_rows) {
++        auto* offsets = work.View(scratch.offsets, ACL_INT64, eligible_rows);
++        auto* eligible = work.View(scratch.eligible_scores, ACL_FLOAT, queries, eligible_rows);
++        work.Run("aclnnIndexSelect", aclnnIndexSelectGetWorkspaceSize, aclnnIndexSelect, source, 1, offsets, eligible);
++        source = eligible;
++    }
++    auto* scores = work.View(scratch.current.scores, ACL_FLOAT, queries, retain);
++    auto* ranks = work.View(identity_labels ? scratch.current.ids : scratch.ranks, ACL_INT64, queries,
++                            retain);
++    work.Run("aclnnTopk", aclnnTopkGetWorkspaceSize, aclnnTopk, source, retain, 1, ip, true, scores, ranks);
++
++    if (identity_labels) {
++        return;
++    }
++    auto* labels = work.View(scratch.labels, ACL_INT64, queries, eligible_rows, true);
++    auto* ids = work.View(scratch.current.ids, ACL_INT64, queries, retain);
++    work.Run("aclnnGather", aclnnGatherGetWorkspaceSize, aclnnGather, labels, 1, ranks, ids);
++}
++
++idx_t
++MergeBlock(SearchScratch& scratch, idx_t queries, idx_t best_count, idx_t current_count, int k, bool ip) {
++    if (best_count == 0) {
++        std::swap(scratch.best, scratch.current);
++        return current_count;
++    }
++    auto& work = scratch.work;
++    const auto total = best_count + current_count;
++    auto* merged_scores = work.View(scratch.merged.scores, ACL_FLOAT, queries, total);
++    auto* merged_ids = work.View(scratch.merged.ids, ACL_INT64, queries, total);
++    work.Concatenate(MakeTensor(scratch.best.scores, ACL_FLOAT, queries, best_count),
++                     MakeTensor(scratch.current.scores, ACL_FLOAT, queries, current_count), merged_scores);
++    work.Concatenate(MakeTensor(scratch.best.ids, ACL_INT64, queries, best_count),
++                     MakeTensor(scratch.current.ids, ACL_INT64, queries, current_count), merged_ids);
++
++    const idx_t retain = std::min<idx_t>(k, total);
++    auto* scores = work.View(scratch.best.scores, ACL_FLOAT, queries, retain);
++    auto* ranks = work.View(scratch.ranks, ACL_INT64, queries, retain);
++    auto* ids = work.View(scratch.best.ids, ACL_INT64, queries, retain);
++    work.Run("aclnnTopk", aclnnTopkGetWorkspaceSize, aclnnTopk, merged_scores, retain, 1, ip, true, scores, ranks);
++    work.Run("aclnnGather", aclnnGatherGetWorkspaceSize, aclnnGather, merged_ids, 1, ranks, ids);
++    return retain;
++}
++
++}  // namespace
++
++struct AscendFlatBackend::Storage {
++    Storage(idx_t rows, size_t stride)
++        : rows(rows), vectors(Allocate(rows * stride * sizeof(float))), norms(Allocate(rows * sizeof(float))) {
++    }
++
++    idx_t rows;
++    DeviceMemory vectors;
++    DeviceMemory norms;
++};
++
++AscendFlatBackend::AscendFlatBackend(faiss::npu::NpuResources* resources, int device, int dim, faiss::MetricType metric)
++    : resources_(resources), device_(device), dim_(dim), stride_(RoundUp(dim, dim <= 64 ? 16 : 64)), metric_(metric) {
++    // The shipped L2 kernel sums full 64-element groups for dimensions above 64.
++    if (!resources || dim <= 0 || stride_ > std::numeric_limits<int>::max() ||
++        (metric != faiss::METRIC_L2 && metric != faiss::METRIC_INNER_PRODUCT)) {
++        throw std::invalid_argument("invalid ASCEND_FLAT backend configuration");
++    }
++    faiss::npu::DeviceScope scope(device_);
++    resources_->getDefaultStream(device_);
++}
++
++AscendFlatBackend::~AscendFlatBackend() = default;
++
++int64_t
++AscendFlatBackend::Size() const noexcept {
++    constexpr int64_t max_bytes = std::numeric_limits<int64_t>::max();
++    const int64_t row_bytes = (stride_ + 1) * sizeof(float);
++    const auto rows = storage_ ? storage_->rows : 0;
++    return rows > max_bytes / row_bytes ? max_bytes : rows * row_bytes;
++}
++
++void
++AscendFlatBackend::CheckInput(idx_t rows, const float* vectors) const {
++    if (rows < 0 || (rows > 0 && vectors == nullptr)) {
++        throw std::invalid_argument("invalid ASCEND_FLAT vector input");
++    }
++    if (static_cast<uint64_t>(rows) > std::numeric_limits<size_t>::max() / sizeof(float) / Dim()) {
++        throw std::overflow_error("ASCEND_FLAT vector input is too large");
++    }
++}
++
++void
++AscendFlatBackend::Add(idx_t rows, const float* vectors) {
++    CheckInput(rows, vectors);
++    if (rows == 0) {
++        return;
++    }
++    const auto row_bytes = static_cast<size_t>(stride_) * sizeof(float);
++    const auto limit = static_cast<idx_t>(std::numeric_limits<size_t>::max() / row_bytes);
++    const auto max_rows = limit - limit % kRowAlignment;
++    if (rows > max_rows - count_) {
++        throw std::overflow_error("ASCEND_FLAT index has too many vectors");
++    }
++    const auto total = count_ + rows;
++    const auto padded_total = RoundUp(total, kRowAlignment);
++    const auto capacity = storage_ ? storage_->rows : 0;
++    faiss::npu::DeviceScope scope(device_);
++    std::unique_ptr<Storage> pending;
++    if (padded_total > capacity) {
++        const auto grow_to = std::min(max_rows, RoundUp(capacity + capacity / 2, kRowAlignment));
++        pending = std::make_unique<Storage>(std::max(padded_total, grow_to), stride_);
++        if (count_ != 0) {
++            Copy(pending->vectors.get(), storage_->vectors.get(), count_ * row_bytes, ACL_MEMCPY_DEVICE_TO_DEVICE);
++            Copy(pending->norms.get(), storage_->norms.get(), count_ * sizeof(float), ACL_MEMCPY_DEVICE_TO_DEVICE);
++        }
++    }
++
++    auto& dst = pending ? *pending : *storage_;
++    auto* dst_vectors = static_cast<float*>(dst.vectors.get());
++    auto* dst_norms = static_cast<float*>(dst.norms.get());
++    const auto page_limit = static_cast<idx_t>(std::max<size_t>(1, kStagingBytes / row_bytes));
++    for (idx_t offset = 0; offset < rows;) {
++        const auto page = std::min(page_limit, rows - offset);
++        const auto staging = PrepareVectors(vectors + offset * Dim(), page, Dim(), stride_);
++        std::vector<float> norms(page, 0.0f);
++        if (metric_ == faiss::METRIC_L2) {
++            for (idx_t row = 0; row < page; ++row) {
++                norms[row] = SquaredNorm(staging.data() + row * stride_, Dim());
++            }
++        }
++        Copy(dst_vectors + (count_ + offset) * stride_, staging.data(), page * row_bytes, ACL_MEMCPY_HOST_TO_DEVICE);
++        Copy(dst_norms + count_ + offset, norms.data(), page * sizeof(float), ACL_MEMCPY_HOST_TO_DEVICE);
++        offset += page;
++    }
++    const auto padding = padded_total - total;
++    if (padding != 0) {
++        CheckAcl(
++            faiss::npu::aclrtMemsetChunked(dst_vectors + total * stride_, padding * row_bytes, 0, padding * row_bytes),
++            "vector padding");
++        CheckAcl(aclrtMemset(dst_norms + total, padding * sizeof(float), 0, padding * sizeof(float)), "norm padding");
++    }
++
++    // Copies are synchronous, and all writes in the existing allocation are
++    // outside its published extent. A failed append leaves old IDs readable.
++    if (pending) {
++        storage_.swap(pending);
++    }
++    count_ = total;
++}
++
++void
++AscendFlatBackend::Search(idx_t rows, const float* vectors, int k, float* distances, idx_t* ids,
++                          const faiss::IDSelector* selector) const {
++    CheckInput(rows, vectors);
++    if (rows == 0) {
++        return;
++    }
++    faiss::npu::validateKSelect(k);
++    if (!distances || !ids || static_cast<uint64_t>(rows) > std::numeric_limits<size_t>::max() / sizeof(idx_t) / k) {
++        throw std::invalid_argument("invalid ASCEND_FLAT search output");
++    }
++    const bool ip = metric_ == faiss::METRIC_INNER_PRODUCT;
++    const auto missing = std::numeric_limits<float>::infinity();
++    const auto result_count = static_cast<size_t>(rows) * k;
++    std::fill_n(distances, result_count, ip ? -missing : missing);
++    std::fill_n(ids, result_count, -1);
++    if (count_ == 0) {
++        return;
++    }
++    // The L2 query-norm reduction sends the number of 64-element groups
++    // to an Ascend C Add instruction whose repeat count is uint8_t.
++    if (!ip && stride_ > kL2MaxDimension) {
++        throw std::invalid_argument("ASCEND_FLAT L2 supports dimensions up to 16320");
++    }
++
++    faiss::npu::DeviceScope scope(device_);
++    const auto cores = faiss::npu::NpuSocInfo::getInstance().getCoreNum(device_);
++    if (cores <= 0) {
++        throw std::runtime_error("ASCEND_FLAT could not determine the Ascend vector-core count");
++    }
++    const auto query_block = std::min({rows, kQueryBlock, static_cast<idx_t>(cores)});
++    const bool batch_mm = query_block > 1 && count_ > kSmallDatabase;
++    // Bound both score buffers and the original distance kernel's int32 lengths.
++    const auto block_limit = std::min({kMaxDatabaseBlock, kScoreTileElements / query_block,
++                                      std::numeric_limits<int32_t>::max() / std::max(stride_, query_block)});
++    const auto database_block = block_limit - block_limit % kRowAlignment;
++    if (database_block == 0) {
++        throw std::invalid_argument("ASCEND_FLAT dimension exceeds the distance operator shape limit");
++    }
++    const auto database_max = RoundUp(std::min(database_block, count_), kRowAlignment);
++    const auto retain_max = std::min<idx_t>(k, count_);
++    SearchScratch scratch(query_block, database_max, stride_, retain_max, cores, batch_mm && !ip,
++                          *resources_, device_, resources_->getDefaultStream(device_));
++    const auto flag_bytes = cores * kCoreFlagWidth * sizeof(uint16_t);
++    std::vector<idx_t> offsets;
++    std::vector<idx_t> labels;
++    offsets.reserve(database_max);
++    labels.reserve(database_max);
++    std::vector<float> host_scores(query_block * retain_max);
++    std::vector<idx_t> host_ids(query_block * retain_max);
++    auto* db_vectors = static_cast<float*>(storage_->vectors.get());
++    auto* db_norms = static_cast<float*>(storage_->norms.get());
++
++    for (idx_t query = 0; query < rows; query += query_block) {
++        const auto batch = std::min(query_block, rows - query);
++        const auto staging = PrepareVectors(vectors + query * Dim(), batch, Dim(), stride_);
++        const bool single_query_mm = batch == 1 && count_ > kSmallDatabase;
++        const float query_norm = single_query_mm && !ip ? SquaredNorm(staging.data(), Dim()) : 0.0f;
++        Copy(scratch.queries, staging.data(), staging.size() * sizeof(float), ACL_MEMCPY_HOST_TO_DEVICE);
++        if (batch_mm && !single_query_mm && !ip) {
++            std::array<float, kQueryBlock> query_norms;
++            for (idx_t row = 0; row < batch; ++row) {
++                query_norms[row] = SquaredNorm(staging.data() + row * stride_, Dim());
++            }
++            Copy(scratch.query_norms, query_norms.data(), batch * sizeof(float), ACL_MEMCPY_HOST_TO_DEVICE);
++        }
++
++        idx_t best_count = 0;
++        for (idx_t block = 0; block < count_; block += database_block) {
++            const auto actual_rows = std::min(database_block, count_ - block);
++            const auto score_rows = single_query_mm || batch_mm ? actual_rows : RoundUp(actual_rows, kRowAlignment);
++            const bool full_first_block = block == 0 && actual_rows == score_rows;
++            offsets.clear();
++            labels.clear();
++            if (selector || !full_first_block) {
++                for (idx_t row = 0; row < actual_rows; ++row) {
++                    if (!selector || selector->is_member(block + row)) {
++                        if (selector || actual_rows != score_rows) {
++                            offsets.push_back(row);
++                        }
++                        labels.push_back(block + row);
++                    }
++                }
++            }
++            const auto eligible = !selector && full_first_block ? actual_rows : static_cast<idx_t>(labels.size());
++            const bool identity_labels = full_first_block && eligible == actual_rows;
++            if (eligible == 0) {
++                continue;
++            }
++            if (eligible != score_rows) {
++                Copy(scratch.offsets, offsets.data(), eligible * sizeof(idx_t), ACL_MEMCPY_HOST_TO_DEVICE);
++            }
++            if (!identity_labels) {
++                Copy(scratch.labels, labels.data(), eligible * sizeof(idx_t), ACL_MEMCPY_HOST_TO_DEVICE);
++            }
++
++            auto& work = scratch.work;
++            if (single_query_mm) {
++                ScoreSingleQuery(scratch, db_vectors + block * stride_, db_norms + block, score_rows, stride_, ip,
++                                 query_norm);
++            } else if (batch_mm) {
++                ScoreQueryBatch(scratch, db_vectors + block * stride_, db_norms + block, batch, score_rows, stride_,
++                                ip);
++            } else {
++                CheckAcl(aclrtMemset(scratch.flags, flag_bytes, 0, flag_bytes), "flag reset");
++                RunDistance(work, work.View(scratch.queries, ACL_FLOAT, batch, stride_),
++                            work.View(db_vectors + block * stride_, ACL_FLOAT, score_rows, stride_),
++                            work.View(db_norms + block, ACL_FLOAT, score_rows), ip,
++                            work.View(scratch.scores, ACL_FLOAT, batch, score_rows),
++                            work.View(scratch.extrema, ACL_FLOAT, batch, score_rows / kRowAlignment * 2),
++                            work.View(scratch.flags, ACL_UINT16, cores, kCoreFlagWidth));
++            }
++            const auto current_count = std::min<idx_t>(k, eligible);
++            SelectBlock(scratch, batch, score_rows, eligible, current_count, ip, identity_labels);
++            best_count = MergeBlock(scratch, batch, best_count, current_count, k, ip);
++            work.FinishBlock();
++        }
++        if (best_count == 0) {
++            // Selectors are shared across the query batch and all later batches.
++            return;
++        }
++        Copy(host_scores.data(), scratch.best.scores, batch * best_count * sizeof(float),
++             ACL_MEMCPY_DEVICE_TO_HOST);
++        Copy(host_ids.data(), scratch.best.ids, batch * best_count * sizeof(idx_t), ACL_MEMCPY_DEVICE_TO_HOST);
++        for (idx_t row = 0; row < batch; ++row) {
++            for (idx_t rank = 0; rank < best_count; ++rank) {
++                const auto pos = row * best_count + rank;
++                const auto id = host_ids[pos];
++                if (id < 0 || id >= count_ || (selector && !selector->is_member(id))) {
++                    throw std::runtime_error("ASCEND_FLAT device returned an invalid vector ID");
++                }
++                ids[(query + row) * k + rank] = id;
++                distances[(query + row) * k + rank] = host_scores[pos];
++            }
++        }
++    }
++}
++
++void
++AscendFlatBackend::Reconstruct(float* out) const {
++    CheckInput(count_, out);
++    if (count_ == 0) {
++        return;
++    }
++    faiss::npu::DeviceScope scope(device_);
++    const auto* data = static_cast<const float*>(storage_->vectors.get());
++    if (stride_ == Dim()) {
++        Copy(out, data, count_ * stride_ * sizeof(float), ACL_MEMCPY_DEVICE_TO_HOST);
++        return;
++    }
++    const auto page_limit = static_cast<idx_t>(std::max<size_t>(1, kStagingBytes / sizeof(float) / stride_));
++    std::vector<float> staging(std::min(page_limit, count_) * stride_);
++    for (idx_t start = 0; start < count_;) {
++        const auto page = std::min(page_limit, count_ - start);
++        Copy(staging.data(), data + start * stride_, page * stride_ * sizeof(float), ACL_MEMCPY_DEVICE_TO_HOST);
++        for (idx_t row = 0; row < page; ++row) {
++            std::copy_n(staging.data() + row * stride_, Dim(), out + (start + row) * Dim());
++        }
++        start += page;
++    }
++}
++
++void
++AscendFlatBackend::ReconstructBatch(idx_t rows, const idx_t* ids, float* out) const {
++    CheckInput(rows, out);
++    if (rows == 0) {
++        return;
++    }
++    if (!ids) {
++        throw std::invalid_argument("missing ASCEND_FLAT reconstruction IDs");
++    }
++    for (idx_t row = 0; row < rows; ++row) {
++        if (ids[row] < 0 || ids[row] >= count_) {
++            throw std::out_of_range("ASCEND_FLAT reconstruction ID out of range");
++        }
++    }
++    faiss::npu::DeviceScope scope(device_);
++    const auto* data = static_cast<const float*>(storage_->vectors.get());
++    const size_t row_bytes = static_cast<size_t>(Dim()) * sizeof(float);
++    for (idx_t row = 0; row < rows; ++row) {
++        Copy(out + row * Dim(), data + ids[row] * stride_, row_bytes, ACL_MEMCPY_DEVICE_TO_HOST);
++    }
++}
++
++}  // namespace knowhere
+diff --git a/src/index/ascend/ascend_flat_backend.h b/src/index/ascend/ascend_flat_backend.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..f2005195b5c530959e59a6dbdd8e8a93bad1d6f0
+--- /dev/null
++++ b/src/index/ascend/ascend_flat_backend.h
+@@ -0,0 +1,74 @@
++// Copyright (C) 2019-2023 Zilliz. All rights reserved.
++//
++// Licensed under the Apache License, Version 2.0 (the "License"); you may not use this file except in compliance
++// with the License. You may obtain a copy of the License at
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software distributed under the License is distributed on
++// an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the License for the
++// specific language governing permissions and limitations under the License.
++
++#pragma once
++
++#include <faiss/Index.h>
++
++#include <memory>
++
++namespace faiss::npu {
++class NpuResources;
++}  // namespace faiss::npu
++
++namespace knowhere {
++
++class AscendFlatBackend {
++ public:
++    AscendFlatBackend(faiss::npu::NpuResources* resources, int device, int dim, faiss::MetricType metric);
++    ~AscendFlatBackend();
++
++    int
++    Dim() const {
++        return dim_;
++    }
++
++    faiss::idx_t
++    Count() const {
++        return count_;
++    }
++
++    faiss::MetricType
++    Metric() const {
++        return metric_;
++    }
++
++    int64_t
++    Size() const noexcept;
++
++    void
++    Add(faiss::idx_t rows, const float* vectors);
++
++    void
++    Search(faiss::idx_t rows, const float* vectors, int k, float* distances, faiss::idx_t* ids,
++           const faiss::IDSelector* selector) const;
++
++    void
++    Reconstruct(float* out) const;
++
++    void
++    ReconstructBatch(faiss::idx_t rows, const faiss::idx_t* ids, float* out) const;
++
++ private:
++    struct Storage;
++
++    void
++    CheckInput(faiss::idx_t rows, const float* vectors) const;
++
++    faiss::npu::NpuResources* resources_;
++    int device_;
++    int dim_;
++    int64_t stride_;
++    faiss::MetricType metric_;
++    faiss::idx_t count_ = 0;
++    std::unique_ptr<Storage> storage_;
++};
++
++}  // namespace knowhere
+diff --git a/src/index/ascend/ascend_flat_config.h b/src/index/ascend/ascend_flat_config.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..8329cc55fb065ee63acc67ed88d885d6b9f13311
+--- /dev/null
++++ b/src/index/ascend/ascend_flat_config.h
+@@ -0,0 +1,57 @@
++// Copyright (C) 2019-2023 Zilliz. All rights reserved.
++//
++// Licensed under the Apache License, Version 2.0 (the "License"); you may not use this file except in compliance
++// with the License. You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software distributed under the License is distributed on
++// an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the License for the
++// specific language governing permissions and limitations under the License.
++
++#ifndef ASCEND_FLAT_CONFIG_H
++#define ASCEND_FLAT_CONFIG_H
++
++#include "index/flat/flat_config.h"
++#include "knowhere/utils.h"
++
++namespace knowhere {
++
++class AscendFlatConfig : public FlatConfig {
++ public:
++    CFG_INT gpu_id;
++
++    KNOHWERE_DECLARE_CONFIG(AscendFlatConfig) {
++        KNOWHERE_CONFIG_DECLARE_FIELD(gpu_id)
++            .description("NPU device id")
++            .set_default(0)
++            .for_train()
++            .for_deserialize()
++            .for_deserialize_from_file();
++    }
++
++    Status
++    CheckAndAdjust(PARAM_TYPE param_type, std::string* err_msg) override {
++        const auto base_status = FlatConfig::CheckAndAdjust(param_type, err_msg);
++        if (base_status != Status::success) {
++            return base_status;
++        }
++
++        if (!metric_type.has_value() ||
++            (!IsMetricType(metric_type.value(), metric::L2) && !IsMetricType(metric_type.value(), metric::IP))) {
++            return HandleError(err_msg, "ASCEND_FLAT supports only L2 and IP", Status::invalid_metric_type);
++        }
++
++        const bool check_npu_config = param_type == PARAM_TYPE::TRAIN || param_type == PARAM_TYPE::DESERIALIZE ||
++                                      param_type == PARAM_TYPE::DESERIALIZE_FROM_FILE;
++        if (check_npu_config && (!gpu_id.has_value() || gpu_id.value() < 0)) {
++            return HandleError(err_msg, "ASCEND_FLAT gpu_id must be non-negative", Status::invalid_args);
++        }
++
++        return Status::success;
++    }
++};
++
++}  // namespace knowhere
++
++#endif /* ASCEND_FLAT_CONFIG_H */
+diff --git a/tests/ut/CMakeLists.txt b/tests/ut/CMakeLists.txt
+index 136509f82158a58e7d508c14672d532ddc7e07fe..8edcb93cff5967a70d9ba4cd33e4b769b6b16d2b 100644
+--- a/tests/ut/CMakeLists.txt
++++ b/tests/ut/CMakeLists.txt
+@@ -29,6 +29,11 @@ else()
+   list(REMOVE_ITEM KNOWHERE_UT_SRCS ${KNOWHERE_CLUSTER_TESTS})
+ endif()
+ 
++if(NOT WITH_FAISS_NPU)
++  knowhere_file_glob(GLOB_RECURSE KNOWHERE_ASCEND_FLAT_TESTS test_ascend_flat.cc)
++  list(REMOVE_ITEM KNOWHERE_UT_SRCS ${KNOWHERE_ASCEND_FLAT_TESTS})
++endif()
++
+ add_executable(knowhere_tests ${KNOWHERE_UT_SRCS})
+ 
+ find_package(Catch2)
+diff --git a/tests/ut/test_ascend_flat.cc b/tests/ut/test_ascend_flat.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..352f36dfe017e979574191b52124e657a2079c65
+--- /dev/null
++++ b/tests/ut/test_ascend_flat.cc
+@@ -0,0 +1,505 @@
++// Copyright (C) 2019-2023 Zilliz. All rights reserved.
++//
++// Licensed under the Apache License, Version 2.0 (the "License"); you may not use this file except in compliance
++// with the License. You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software distributed under the License is distributed on
++// an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the License for the
++// specific language governing permissions and limitations under the License.
++
++#include <algorithm>
++#include <cmath>
++#include <cstdlib>
++#include <future>
++#include <limits>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include "catch2/catch_approx.hpp"
++#include "catch2/catch_test_macros.hpp"
++#include "knowhere/comp/index_param.h"
++#include "knowhere/feature.h"
++#include "knowhere/index/index_factory.h"
++#include "knowhere/version.h"
++#include "utils.h"
++
++namespace {
++
++constexpr int64_t kDim = 2;
++constexpr int64_t kBaseRows = 4;
++constexpr char kRunNpuTestsEnv[] = "KNOWHERE_ASCEND_FLAT_RUN_NPU_TESTS";
++constexpr char kNoDeviceTestEnv[] = "KNOWHERE_ASCEND_FLAT_EXPECT_NO_DEVICE";
++constexpr char kNoCustomOpTestEnv[] = "KNOWHERE_ASCEND_FLAT_EXPECT_NO_CUSTOM_OP";
++
++bool
++EnvIsOne(const char* name) {
++    const char* value = std::getenv(name);
++    return value != nullptr && std::string(value) == "1";
++}
++
++knowhere::DataSetPtr
++MakeFloatDataSet(const std::vector<float>& values, const int64_t rows, const int64_t dim = kDim) {
++    REQUIRE(values.size() == static_cast<size_t>(rows * dim));
++    auto tensor = std::make_unique<float[]>(values.size());
++    std::copy(values.begin(), values.end(), tensor.get());
++    auto dataset = knowhere::GenDataSet(rows, dim, tensor.release());
++    dataset->SetIsOwner(true);
++    return dataset;
++}
++
++knowhere::DataSetPtr
++MakeBaseDataSet() {
++    return MakeFloatDataSet({1.0f, 0.0f, 0.0f, 1.0f, -1.0f, 0.0f, 2.0f, 0.0f}, kBaseRows);
++}
++
++knowhere::DataSetPtr
++MakeQueryDataSet() {
++    return MakeFloatDataSet({1.0f, 0.0f}, 1);
++}
++
++knowhere::Json
++MakeConfig(const char* metric, const int32_t k, const int32_t gpu_id = 0) {
++    knowhere::Json json;
++    json[knowhere::meta::DIM] = kDim;
++    json[knowhere::meta::METRIC_TYPE] = metric;
++    json[knowhere::meta::TOPK] = k;
++    json[knowhere::meta::DEVICE_ID] = gpu_id;
++    return json;
++}
++
++knowhere::expected<knowhere::Index<knowhere::IndexNode>>
++CreateAscendFlat() {
++    return knowhere::IndexFactory::Instance().Create<knowhere::fp32>(
++        knowhere::IndexEnum::INDEX_ASCEND_FLAT, knowhere::Version::GetCurrentVersion().VersionNumber());
++}
++
++void
++SkipUnlessNpuTestEnvironment() {
++    if (!EnvIsOne(kRunNpuTestsEnv)) {
++        SKIP("set KNOWHERE_ASCEND_FLAT_RUN_NPU_TESTS=1 in a CANN/NPU test environment");
++    }
++}
++
++std::vector<uint8_t>
++MakeFilter(const std::vector<int64_t>& filtered_ids, const int64_t rows = kBaseRows) {
++    std::vector<uint8_t> bits(static_cast<size_t>((rows + 7) / 8), 0);
++    for (const auto id : filtered_ids) {
++        REQUIRE(id >= 0);
++        REQUIRE(id < rows);
++        bits[static_cast<size_t>(id >> 3)] |= static_cast<uint8_t>(1U << (id & 7));
++    }
++    return bits;
++}
++
++void
++CheckMissingTail(const knowhere::DataSetPtr& result, const char* metric, const int32_t k, const int32_t valid_count) {
++    REQUIRE(result != nullptr);
++    REQUIRE(result->GetRows() == 1);
++    REQUIRE(result->GetDim() == k);
++    const auto* ids = result->GetIds();
++    const auto* distances = result->GetDistance();
++    REQUIRE(ids != nullptr);
++    REQUIRE(distances != nullptr);
++
++    const float sentinel = knowhere::IsMetricType(metric, knowhere::metric::IP)
++                               ? -std::numeric_limits<float>::infinity()
++                               : std::numeric_limits<float>::infinity();
++    for (int32_t i = 0; i < valid_count; ++i) {
++        CHECK(ids[i] >= 0);
++        CHECK(std::isfinite(distances[i]));
++    }
++    for (int32_t i = valid_count; i < k; ++i) {
++        CHECK(ids[i] == -1);
++        CHECK(distances[i] == sentinel);
++    }
++}
++
++}  // namespace
++
++TEST_CASE("ASCEND_FLAT rejects unsupported metric without touching the device", "[ascend][npu][config]") {
++    REQUIRE(knowhere::IndexFactory::Instance().FeatureCheck(knowhere::IndexEnum::INDEX_ASCEND_FLAT,
++                                                            knowhere::feature::FLOAT32));
++    REQUIRE_FALSE(knowhere::IndexFactory::Instance().FeatureCheck(knowhere::IndexEnum::INDEX_ASCEND_FLAT,
++                                                                  knowhere::feature::NO_TRAIN));
++    REQUIRE_FALSE(knowhere::IndexFactory::Instance().FeatureCheck(knowhere::IndexEnum::INDEX_ASCEND_FLAT,
++                                                                  knowhere::feature::KNN));
++    REQUIRE_FALSE(knowhere::IndexFactory::Instance().FeatureCheck(knowhere::IndexEnum::INDEX_ASCEND_FLAT,
++                                                                  knowhere::feature::GPU));
++
++    auto idx_or = CreateAscendFlat();
++    REQUIRE(idx_or.has_value());
++    auto idx = std::move(idx_or.value());
++
++    const auto dataset = MakeBaseDataSet();
++    const auto status = idx.Build(dataset, MakeConfig(knowhere::metric::COSINE, 1));
++    REQUIRE(status == knowhere::Status::invalid_metric_type);
++}
++
++TEST_CASE("ASCEND_FLAT L2 build and search", "[ascend][npu]") {
++    SkipUnlessNpuTestEnvironment();
++
++    auto idx_or = CreateAscendFlat();
++    REQUIRE(idx_or.has_value());
++    auto idx = std::move(idx_or.value());
++    const auto base = MakeBaseDataSet();
++    const auto query = MakeQueryDataSet();
++    const auto config = MakeConfig(knowhere::metric::L2, 3);
++
++    REQUIRE(idx.Build(base, config) == knowhere::Status::success);
++    REQUIRE(idx.Count() == kBaseRows);
++    auto result = idx.Search(query, config, nullptr);
++    REQUIRE(result.has_value());
++    REQUIRE(result.value()->GetRows() == 1);
++    REQUIRE(result.value()->GetDim() == 3);
++    REQUIRE(result.value()->GetIds() != nullptr);
++    REQUIRE(result.value()->GetDistance() != nullptr);
++    CHECK(result.value()->GetIds()[0] == 0);
++    CHECK(result.value()->GetIds()[1] == 3);
++    CHECK(result.value()->GetIds()[2] == 1);
++    CHECK(result.value()->GetDistance()[0] == Catch::Approx(0.0f).margin(0.01f));
++    CHECK(result.value()->GetDistance()[1] == Catch::Approx(1.0f).margin(0.01f));
++    CHECK(result.value()->GetDistance()[2] == Catch::Approx(2.0f).margin(0.01f));
++}
++
++TEST_CASE("ASCEND_FLAT IP build and search", "[ascend][npu]") {
++    SkipUnlessNpuTestEnvironment();
++
++    auto idx_or = CreateAscendFlat();
++    REQUIRE(idx_or.has_value());
++    auto idx = std::move(idx_or.value());
++    const auto base = MakeBaseDataSet();
++    const auto query = MakeQueryDataSet();
++    const auto config = MakeConfig(knowhere::metric::IP, 3);
++
++    REQUIRE(idx.Build(base, config) == knowhere::Status::success);
++    auto result = idx.Search(query, config, nullptr);
++    REQUIRE(result.has_value());
++    REQUIRE(result.value()->GetIds() != nullptr);
++    REQUIRE(result.value()->GetDistance() != nullptr);
++    CHECK(result.value()->GetIds()[0] == 3);
++    CHECK(result.value()->GetIds()[1] == 0);
++    CHECK(result.value()->GetIds()[2] == 1);
++    CHECK(result.value()->GetDistance()[0] == Catch::Approx(2.0f).margin(0.01f));
++    CHECK(result.value()->GetDistance()[1] == Catch::Approx(1.0f).margin(0.01f));
++    CHECK(result.value()->GetDistance()[2] == Catch::Approx(0.0f).margin(0.01f));
++}
++
++TEST_CASE("ASCEND_FLAT bitset filtering preserves sentinel tails", "[ascend][npu]") {
++    SkipUnlessNpuTestEnvironment();
++
++    for (const auto* metric : {knowhere::metric::L2, knowhere::metric::IP}) {
++        auto idx_or = CreateAscendFlat();
++        REQUIRE(idx_or.has_value());
++        auto idx = std::move(idx_or.value());
++        const auto base = MakeBaseDataSet();
++        const auto query = MakeQueryDataSet();
++        const auto config = MakeConfig(metric, 4);
++        REQUIRE(idx.Build(base, config) == knowhere::Status::success);
++
++        const auto no_filter_shortage_config = MakeConfig(metric, 6);
++        auto no_filter_shortage = idx.Search(query, no_filter_shortage_config, nullptr);
++        REQUIRE(no_filter_shortage.has_value());
++        CheckMissingTail(no_filter_shortage.value(), metric, 6, kBaseRows);
++
++        const auto partial_bits = MakeFilter({0});
++        const knowhere::BitsetView partial_bitset(partial_bits.data(), kBaseRows);
++        auto partial_result = idx.Search(query, config, partial_bitset);
++        REQUIRE(partial_result.has_value());
++        REQUIRE(partial_result.value()->GetIds() != nullptr);
++        const auto* partial_ids = partial_result.value()->GetIds();
++        CHECK(std::find(partial_ids, partial_ids + 4, 0) == partial_ids + 4);
++
++        const auto shortage_bits = MakeFilter({0, 1});
++        const knowhere::BitsetView shortage_bitset(shortage_bits.data(), kBaseRows);
++        auto shortage_result = idx.Search(query, config, shortage_bitset);
++        REQUIRE(shortage_result.has_value());
++        CheckMissingTail(shortage_result.value(), metric, 4, 2);
++        for (int32_t i = 0; i < 2; ++i) {
++            CHECK(shortage_result.value()->GetIds()[i] != 0);
++            CHECK(shortage_result.value()->GetIds()[i] != 1);
++        }
++
++        const auto full_bits = MakeFilter({0, 1, 2, 3});
++        const knowhere::BitsetView full_bitset(full_bits.data(), kBaseRows);
++        auto full_result = idx.Search(query, config, full_bitset);
++        REQUIRE(full_result.has_value());
++        CheckMissingTail(full_result.value(), metric, 4, 0);
++    }
++}
++
++TEST_CASE("ASCEND_FLAT applies a cross-byte bitset to multiple queries", "[ascend][npu]") {
++    SkipUnlessNpuTestEnvironment();
++
++    std::vector<float> values;
++    for (int64_t i = 0; i < 10; ++i) {
++        values.push_back(static_cast<float>(i));
++        values.push_back(0.0f);
++    }
++    auto idx_or = CreateAscendFlat();
++    REQUIRE(idx_or.has_value());
++    auto idx = std::move(idx_or.value());
++    const auto base = MakeFloatDataSet(values, 10);
++    const auto query = MakeFloatDataSet({8.0f, 0.0f, 1.0f, 0.0f}, 2);
++    const auto config = MakeConfig(knowhere::metric::L2, 1);
++    REQUIRE(idx.Build(base, config) == knowhere::Status::success);
++
++    const auto bits = MakeFilter({1, 8}, 10);
++    const knowhere::BitsetView bitset(bits.data(), 10);
++    auto result = idx.Search(query, config, bitset);
++    REQUIRE(result.has_value());
++    REQUIRE(result.value()->GetRows() == 2);
++    REQUIRE(result.value()->GetDim() == 1);
++    REQUIRE(result.value()->GetIds() != nullptr);
++    CHECK(result.value()->GetIds()[0] >= 0);
++    CHECK(result.value()->GetIds()[0] != 8);
++    CHECK(result.value()->GetIds()[1] >= 0);
++    CHECK(result.value()->GetIds()[1] != 1);
++}
++
++TEST_CASE("ASCEND_FLAT keeps eligible boundary scores across database blocks", "[ascend][npu]") {
++    SkipUnlessNpuTestEnvironment();
++
++    constexpr int64_t rows = 16403;
++    constexpr int64_t dim = 64;
++    constexpr int64_t first = 7;
++    constexpr int64_t second = 8193;
++    constexpr int64_t third = rows - 1;
++    constexpr int32_t k = 5;
++
++    for (const auto* metric : {knowhere::metric::L2, knowhere::metric::IP}) {
++        const bool ip = knowhere::IsMetricType(metric, knowhere::metric::IP);
++        std::vector<float> values(rows * dim, 0.0f);
++        std::vector<float> queries(2 * dim, 0.0f);
++        if (ip) {
++            values[first * dim] = -1.0f;
++            values[second * dim] = -2.0f;
++            values[third * dim] = -65504.0f;
++            queries[0] = 1.0f;
++            queries[dim] = -1.0f;
++        } else {
++            values[first * dim] = 1.0f;
++            values[second * dim] = 2.0f;
++            values[third * dim] = 4.0f;
++            values[third * dim + 1] = 12.0f;
++            values[third * dim + 2] = 88.0f;
++            values[third * dim + 3] = 240.0f;
++            queries[dim] = 2.0f;
++        }
++        std::vector<uint8_t> bits((rows + 7) / 8, 0xff);
++        for (const auto id : {first, second, third}) {
++            bits[id / 8] &= static_cast<uint8_t>(~(1U << (id % 8)));
++        }
++        const knowhere::BitsetView bitset(bits.data(), rows);
++        auto config = MakeConfig(metric, k);
++        config[knowhere::meta::DIM] = dim;
++        auto idx_or = CreateAscendFlat();
++        REQUIRE(idx_or.has_value());
++        auto idx = std::move(idx_or.value());
++        REQUIRE(idx.Build(MakeFloatDataSet(values, rows, dim), config) == knowhere::Status::success);
++        const auto query = MakeFloatDataSet(queries, 2, dim);
++
++        auto check = [&](const knowhere::DataSetPtr& result) {
++            REQUIRE(result->GetRows() == 2);
++            REQUIRE(result->GetDim() == k);
++            const auto* ids = result->GetIds();
++            const auto* distances = result->GetDistance();
++            REQUIRE(ids != nullptr);
++            REQUIRE(distances != nullptr);
++            CHECK(ids[0] == first);
++            CHECK(ids[1] == second);
++            CHECK(ids[2] == third);
++            CHECK(distances[2] == Catch::Approx(ip ? -65504.0f : 65504.0f).margin(0.5f));
++            CHECK(ids[k] == (ip ? third : second));
++            CHECK(ids[k + 1] == (ip ? second : first));
++            CHECK(ids[k + 2] == (ip ? first : third));
++            for (int64_t row = 0; row < 2; ++row) {
++                for (int64_t rank = 3; rank < k; ++rank) {
++                    CHECK(ids[row * k + rank] == -1);
++                    const float missing = ip ? -std::numeric_limits<float>::infinity()
++                                             : std::numeric_limits<float>::infinity();
++                    CHECK(distances[row * k + rank] == missing);
++                }
++            }
++        };
++        auto result = idx.Search(query, config, bitset);
++        REQUIRE(result.has_value());
++        check(result.value());
++
++        knowhere::BinarySet binary_set;
++        REQUIRE(idx.Serialize(binary_set) == knowhere::Status::success);
++        auto reloaded_or = CreateAscendFlat();
++        REQUIRE(reloaded_or.has_value());
++        auto reloaded = std::move(reloaded_or.value());
++        REQUIRE(reloaded.Deserialize(binary_set, config) == knowhere::Status::success);
++        auto reloaded_result = reloaded.Search(query, config, bitset);
++        REQUIRE(reloaded_result.has_value());
++        check(reloaded_result.value());
++    }
++}
++
++TEST_CASE("ASCEND_FLAT serializes and reloads into a new instance", "[ascend][npu]") {
++    SkipUnlessNpuTestEnvironment();
++
++    for (const auto* metric : {knowhere::metric::L2, knowhere::metric::IP}) {
++        auto idx_or = CreateAscendFlat();
++        REQUIRE(idx_or.has_value());
++        auto idx = std::move(idx_or.value());
++        const auto base = MakeBaseDataSet();
++        const auto query = MakeQueryDataSet();
++        const auto config = MakeConfig(metric, 2);
++        REQUIRE(idx.Build(base, config) == knowhere::Status::success);
++
++        auto before = idx.Search(query, config, nullptr);
++        REQUIRE(before.has_value());
++
++        knowhere::BinarySet binary_set;
++        REQUIRE(idx.Serialize(binary_set) == knowhere::Status::success);
++
++        auto reloaded_or = CreateAscendFlat();
++        REQUIRE(reloaded_or.has_value());
++        auto reloaded = std::move(reloaded_or.value());
++        REQUIRE(reloaded.Deserialize(binary_set, config) == knowhere::Status::success);
++        REQUIRE(reloaded.Count() == kBaseRows);
++        auto after = reloaded.Search(query, config, nullptr);
++        REQUIRE(after.has_value());
++        REQUIRE(before.value()->GetIds() != nullptr);
++        REQUIRE(before.value()->GetDistance() != nullptr);
++        REQUIRE(after.value()->GetIds() != nullptr);
++        REQUIRE(after.value()->GetDistance() != nullptr);
++        for (int32_t i = 0; i < 2; ++i) {
++            CHECK(after.value()->GetIds()[i] == before.value()->GetIds()[i]);
++            CHECK(after.value()->GetDistance()[i] == Catch::Approx(before.value()->GetDistance()[i]).margin(0.001f));
++        }
++    }
++}
++
++TEST_CASE("ASCEND_FLAT reconstructs FP16 device storage within tolerance", "[ascend][npu]") {
++    SkipUnlessNpuTestEnvironment();
++
++    auto idx_or = CreateAscendFlat();
++    REQUIRE(idx_or.has_value());
++    auto idx = std::move(idx_or.value());
++    const std::vector<float> values = {0.1f, -0.3f, 1.25f, 2.75f, -3.125f, 0.007f, 3.9f, -2.6f};
++    const auto base = MakeFloatDataSet(values, kBaseRows);
++    const auto config = MakeConfig(knowhere::metric::L2, 1);
++    REQUIRE(idx.Build(base, config) == knowhere::Status::success);
++
++    const std::vector<int64_t> requested_ids = {2, 0, 3};
++    const auto ids = knowhere::GenIdsDataSet(static_cast<int64_t>(requested_ids.size()), requested_ids.data());
++    auto result = idx.GetVectorByIds(ids);
++    REQUIRE(result.has_value());
++    REQUIRE(result.value()->GetRows() == static_cast<int64_t>(requested_ids.size()));
++    REQUIRE(result.value()->GetDim() == kDim);
++    REQUIRE(result.value()->GetTensor() != nullptr);
++    const auto* reconstructed = static_cast<const float*>(result.value()->GetTensor());
++    for (size_t i = 0; i < requested_ids.size(); ++i) {
++        const size_t source_offset = static_cast<size_t>(requested_ids[i]) * static_cast<size_t>(kDim);
++        CHECK(reconstructed[i * static_cast<size_t>(kDim)] == Catch::Approx(values[source_offset]).margin(0.01f));
++        CHECK(reconstructed[i * static_cast<size_t>(kDim) + 1] ==
++              Catch::Approx(values[source_offset + 1]).margin(0.01f));
++    }
++}
++
++TEST_CASE("ASCEND_FLAT second build replaces the existing index", "[ascend][npu]") {
++    SkipUnlessNpuTestEnvironment();
++
++    auto idx_or = CreateAscendFlat();
++    REQUIRE(idx_or.has_value());
++    auto idx = std::move(idx_or.value());
++    const auto first = MakeBaseDataSet();
++    const auto second = MakeFloatDataSet({100.0f, 100.0f, 101.0f, 100.0f}, 2);
++    const auto query = MakeFloatDataSet({101.0f, 100.0f}, 1);
++    const auto config = MakeConfig(knowhere::metric::L2, 1);
++
++    REQUIRE(idx.Build(first, config) == knowhere::Status::success);
++    REQUIRE(idx.Count() == kBaseRows);
++    REQUIRE(idx.Build(second, config) == knowhere::Status::success);
++    REQUIRE(idx.Count() == 2);
++
++    auto result = idx.Search(query, config, nullptr);
++    REQUIRE(result.has_value());
++    CHECK(result.value()->GetIds()[0] == 1);
++    CHECK(result.value()->GetDistance()[0] == Catch::Approx(0.0f).margin(0.01f));
++}
++
++TEST_CASE("ASCEND_FLAT concurrent searches are stable", "[ascend][npu]") {
++    SkipUnlessNpuTestEnvironment();
++
++    auto idx_or = CreateAscendFlat();
++    REQUIRE(idx_or.has_value());
++    auto idx = std::move(idx_or.value());
++    const auto base = MakeBaseDataSet();
++    const auto query = MakeQueryDataSet();
++    const auto config = MakeConfig(knowhere::metric::L2, 3);
++    REQUIRE(idx.Build(base, config) == knowhere::Status::success);
++
++    auto search = [&idx, &query, &config]() { return idx.Search(query, config, nullptr); };
++    auto first = std::async(std::launch::async, search);
++    auto second = std::async(std::launch::async, search);
++    auto first_result = first.get();
++    auto second_result = second.get();
++    REQUIRE(first_result.has_value());
++    REQUIRE(second_result.has_value());
++    REQUIRE(first_result.value()->GetIds() != nullptr);
++    REQUIRE(second_result.value()->GetIds() != nullptr);
++    REQUIRE(first_result.value()->GetDistance() != nullptr);
++    REQUIRE(second_result.value()->GetDistance() != nullptr);
++    for (int32_t i = 0; i < 3; ++i) {
++        CHECK(first_result.value()->GetIds()[i] == second_result.value()->GetIds()[i]);
++        CHECK(first_result.value()->GetDistance()[i] ==
++              Catch::Approx(second_result.value()->GetDistance()[i]).margin(0.001f));
++    }
++}
++
++TEST_CASE("ASCEND_FLAT rejects an out-of-range device", "[ascend][npu]") {
++    SkipUnlessNpuTestEnvironment();
++
++    auto idx_or = CreateAscendFlat();
++    REQUIRE(idx_or.has_value());
++    auto idx = std::move(idx_or.value());
++    const auto status = idx.Build(MakeBaseDataSet(), MakeConfig(knowhere::metric::L2, 1, std::numeric_limits<int32_t>::max()));
++    REQUIRE(status == knowhere::Status::invalid_args);
++}
++
++TEST_CASE("ASCEND_FLAT RangeSearch is not implemented", "[ascend][npu]") {
++    auto idx_or = CreateAscendFlat();
++    REQUIRE(idx_or.has_value());
++    auto idx = std::move(idx_or.value());
++    auto config = MakeConfig(knowhere::metric::L2, 1);
++    config[knowhere::meta::RADIUS] = 1.0f;
++    auto result = idx.RangeSearch(MakeQueryDataSet(), config, nullptr);
++    REQUIRE(!result.has_value());
++    REQUIRE(result.error() == knowhere::Status::not_implemented);
++}
++
++// FlatOpApi resolves operator addresses through function-static caches. Run each negative case alone, with its
++// corresponding environment marker, so a previous successful NPU case cannot turn an unavailable dependency into a
++// false positive.
++TEST_CASE("ASCEND_FLAT reports no NPU device", "[ascend][npu][no-device]") {
++    if (!EnvIsOne(kNoDeviceTestEnv)) {
++        SKIP("run this case alone with KNOWHERE_ASCEND_FLAT_EXPECT_NO_DEVICE=1 on a host without an NPU");
++    }
++
++    auto idx_or = CreateAscendFlat();
++    REQUIRE(idx_or.has_value());
++    auto idx = std::move(idx_or.value());
++    const auto status = idx.Build(MakeBaseDataSet(), MakeConfig(knowhere::metric::L2, 1));
++    REQUIRE(status == knowhere::Status::faiss_inner_error);
++}
++
++TEST_CASE("ASCEND_FLAT reports missing custom operators", "[ascend][npu][no-custom-op]") {
++    if (!EnvIsOne(kNoCustomOpTestEnv)) {
++        SKIP("run this case alone with KNOWHERE_ASCEND_FLAT_EXPECT_NO_CUSTOM_OP=1 and custom operators unavailable");
++    }
++
++    auto idx_or = CreateAscendFlat();
++    REQUIRE(idx_or.has_value());
++    auto idx = std::move(idx_or.value());
++    REQUIRE(idx.Build(MakeBaseDataSet(), MakeConfig(knowhere::metric::L2, 1)) == knowhere::Status::success);
++    auto result = idx.Search(MakeQueryDataSet(), MakeConfig(knowhere::metric::L2, 1), nullptr);
++    REQUIRE(!result.has_value());
++    REQUIRE(result.error() == knowhere::Status::faiss_inner_error);
++}
+diff --git a/tests/ut/test_utils.cc b/tests/ut/test_utils.cc
+index 92b8c081e790a15ab11b3c373b5eb6c72168c915..b5de4a78dca7a1987cb636d2ab14764ffc435cee 100644
+--- a/tests/ut/test_utils.cc
++++ b/tests/ut/test_utils.cc
+@@ -154,6 +154,14 @@ TEST_CASE("Test Version") {
+     REQUIRE(knowhere::Version::GetCurrentVersion() <= knowhere::Version::GetMaximumVersion());
+ }
+ 
++TEST_CASE("ASCEND_FLAT flat classification follows the build option", "[utils][config]") {
++#ifdef KNOWHERE_WITH_FAISS_NPU
++    REQUIRE(knowhere::IsFlatIndex(knowhere::IndexEnum::INDEX_ASCEND_FLAT));
++#else
++    REQUIRE_FALSE(knowhere::IsFlatIndex(knowhere::IndexEnum::INDEX_ASCEND_FLAT));
++#endif
++}
++
+ TEST_CASE("Test DiskLoad") {
+     REQUIRE(knowhere::UseDiskLoad(knowhere::IndexEnum::INDEX_DISKANN,
+                                   knowhere::Version::GetCurrentVersion().VersionNumber()));

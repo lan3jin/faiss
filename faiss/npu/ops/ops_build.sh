@@ -1,0 +1,300 @@
+#!/bin/bash
+# Copyright (c) 2026 Huawei Technologies Co., Ltd.
+# All rights reserved.
+#
+# Licensed under the MIT License (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# https://opensource.org/license/mit
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+set -e
+
+export BASE_PATH=$(cd "$(dirname $0)" && pwd)
+export BUILD_PATH="${BASE_PATH}/build"
+export BUILD_OUT_PATH="${BASE_PATH}/build_out"
+
+CANN_3RD_LIB_PATH="${BASE_PATH}/third_party"
+VERBOSE=""
+THREAD_NUM=8
+BUILD_TYPE="Release"
+COMPUTE_UNIT="${COMPUTE_UNIT:-ascend910b}" # 默认 ascend910b，可通过环境变量 COMPUTE_UNIT 传入
+COMPILED_OPS="${COMPILED_OPS:-}" # 为空时，编译所有算子
+
+# 合法芯片类型列表
+VALID_COMPUTE_UNITS=("ascend910b" "ascend910_93" "ascend950")
+
+validate_compute_unit() {
+    local input="$1"
+    # 支持分号分隔的多个芯片类型
+    local IFS=';'
+    local units=($input)
+    unset IFS
+    for unit in "${units[@]}"; do
+        local valid=false
+        for legal in "${VALID_COMPUTE_UNITS[@]}"; do
+            if [ "$unit" = "$legal" ]; then
+                valid=true
+                break
+            fi
+        done
+        if [ "$valid" = false ]; then
+            echo "[ERROR] 非法芯片类型: '${unit}'"
+            echo "       合法类型: ${VALID_COMPUTE_UNITS[*]}"
+            if [ "$unit" = "ascend950" ]; then
+                echo "[ERROR] ascend950 is retired; use ascend950 instead."
+            fi
+            exit 1
+        fi
+    done
+}
+
+assemble_cmake_args() {
+    CMAKE_ARGS="$CMAKE_ARGS -DENABLE_CUSTOM=TRUE -DENABLE_BINARY=TRUE -DENABLE_PACKAGE=TRUE"
+    COMPILED_OPS="${COMPILED_OPS//,/;}"
+    CMAKE_ARGS="$CMAKE_ARGS -DASCEND_OP_NAME=${COMPILED_OPS}"
+    CMAKE_ARGS="$CMAKE_ARGS -DCMAKE_BUILD_TYPE=${BUILD_TYPE}"
+    CMAKE_ARGS="$CMAKE_ARGS -DASCEND_COMPUTE_UNIT=${COMPUTE_UNIT}"
+    CMAKE_ARGS="$CMAKE_ARGS -DCANN_3RD_LIB_PATH=${CANN_3RD_LIB_PATH}"
+}
+
+cmake_init() {
+    if [ ! -d "${BUILD_PATH}" ]; then
+        mkdir -p "${BUILD_PATH}"
+    fi
+    [ -f "${BUILD_PATH}/CMakeCache.txt" ] && rm -f ${BUILD_PATH}/CMakeCache.txt
+    cmake -S "${BASE_PATH}" -B "${BUILD_PATH}" ${CMAKE_ARGS}
+    cd "${BUILD_PATH}"
+}
+
+clean() {
+    if [ -d "${BUILD_PATH}" ]; then
+        rm -rf ${BUILD_PATH}/*
+    fi
+    if [ -d "${BUILD_OUT_PATH}" ]; then
+        rm -rf ${BUILD_OUT_PATH}/*
+    fi
+}
+
+# Sandboxed ASCEND_OPP_PATH with built-in opp only, isolating vendor op_proto
+# packages to avoid same-name registration conflicts with third-party vendors
+# and with legacy faiss_npu packages that predate the Faiss prefix
+# (for example AscendcIvfpqSubspaceDistance).
+setup_opp_sandbox() {
+    if [ -z "${ASCEND_OPP_PATH}" ]; then
+        echo "[WARN] ASCEND_OPP_PATH is not set, skip OPP sandbox setup."
+        return
+    fi
+    OPP_SANDBOX_PATH="${BUILD_PATH}/opp_sandbox"
+    ORIG_ASCEND_OPP_PATH="${ASCEND_OPP_PATH}"
+    mkdir -p "${OPP_SANDBOX_PATH}"
+    if [ -d "${ASCEND_OPP_PATH}/built-in" ]; then
+        cp -r "${ASCEND_OPP_PATH}/built-in" "${OPP_SANDBOX_PATH}/"
+        export ASCEND_OPP_PATH="${OPP_SANDBOX_PATH}"
+        echo "[INFO] OPP sandbox enabled: ASCEND_OPP_PATH=${ASCEND_OPP_PATH} (vendors isolated)"
+        check_vendor_conflict
+    else
+        echo "[WARN] No built-in opp under ${ASCEND_OPP_PATH}, keep original ASCEND_OPP_PATH."
+    fi
+}
+
+# Warn on stale vendor packages under the deployment OPP path that may conflict at runtime.
+check_vendor_conflict() {
+    local vendors_dir="${ORIG_ASCEND_OPP_PATH}/vendors"
+    [ -d "${vendors_dir}" ] || return 0
+    local vendor_name
+    for vendor_dir in "${vendors_dir}"/*/; do
+        [ -d "${vendor_dir}" ] || continue
+        vendor_name=$(basename "${vendor_dir}")
+        if find "${vendor_dir}" -name "*.om" -o -name "libopapi.so" 2>/dev/null | grep -q .; then
+            echo "[WARN] Detected vendor '${vendor_name}' under ${vendors_dir}."
+            echo "       If it registers the same op names (e.g. AscendcIvfpqSubspaceDistance),"
+            echo "       the build is safe (sandboxed), but at deployment the vendor package"
+            echo "       may shadow this build's custom ops. Remove stale vendor dirs or"
+            echo "       reinstall this op package to refresh them."
+        fi
+    done
+}
+
+# Build a cmake target if it exists in the project; no-op otherwise
+cmake_build_if_exists() {
+    local target="$1"
+    local all_targets
+    all_targets=$(cmake --build . --target help 2>/dev/null)
+    if echo "${all_targets}" | grep -wq "${target}"; then
+        cmake --build . --target "${target}" -- ${VERBOSE} -j $THREAD_NUM
+    fi
+}
+
+# Compile against the op metadata generated by this build. An older installed
+# faiss_npu_math package may have a different attribute list for the same op.
+stage_build_op_info() {
+    local vendor_dir="${BUILD_PATH}/opp_sandbox/vendors/faiss_npu_math"
+    local unit src dst all_targets
+    all_targets=$(cmake --build "${BUILD_PATH}" --target help)
+    BINARY_COMPUTE_UNITS=()
+    local units=(${COMPUTE_UNIT//;/ })
+    for unit in "${units[@]}"; do
+        # A prepare target exists only when selected operators support this unit.
+        if ! echo "${all_targets}" | grep -wq "prepare_binary_compile_${unit}"; then
+            echo "[WARN] No binary compile tasks for compute unit '${unit}', skipped."
+            continue
+        fi
+        src="${BUILD_PATH}/tbe/op_info_cfg/ai_core/${unit}/aic-${unit}-ops-info.json"
+        dst="${vendor_dir}/op_impl/ai_core/tbe/config/${unit}"
+        if [ ! -f "${src}" ]; then
+            echo "[ERROR] Generated op info is missing: ${src}"
+            exit 1
+        fi
+        mkdir -p "${dst}"
+        cp "${src}" "${dst}/"
+        BINARY_COMPUTE_UNITS+=("${unit}")
+    done
+    if [ "${#BINARY_COMPUTE_UNITS[@]}" -eq 0 ]; then
+        echo "[ERROR] No matching binary compile tasks for requested compute units: ${COMPUTE_UNIT}"
+        exit 1
+    fi
+    echo "[INFO] Binary compute units: ${BINARY_COMPUTE_UNITS[*]}"
+    export ASCEND_CUSTOM_OPP_PATH="${vendor_dir}"
+    echo "[INFO] Compiling with current op metadata: ${ASCEND_CUSTOM_OPP_PATH}"
+}
+
+build_binary() {
+    echo "--------------- prepare build start ---------------"
+    cmake_build_if_exists "gen_bin_scripts"
+    stage_build_op_info
+    echo "--------------- prepare build end ---------------"
+
+    echo "--------------- binary build start ---------------"
+
+    local UNITS=("${BINARY_COMPUTE_UNITS[@]}")
+    for unit in "${UNITS[@]}"; do
+        local target="prepare_binary_compile_${unit}"
+        if cmake --build . --target help 2>/dev/null | grep -wq "${target}"; then
+            cmake --build . --target "${target}" -- ${VERBOSE} -j $THREAD_NUM || {
+                echo "[ERROR] Kernel compile failed!" && exit 1
+            }
+            local opc_list_num
+            opc_list_num=$(wc -l <"${BUILD_PATH}/binary/${unit}/bin/opc_cmd/opc_cmd.sh")
+            CMAKE_ARGS="${CMAKE_ARGS} -DOPC_NUM_${unit}=${opc_list_num}"
+        fi
+    done
+
+    echo "[INFO] CMAKE_ARGS is: ${CMAKE_ARGS}"
+    cmake -S "${BASE_PATH}" -B "${BUILD_PATH}" ${CMAKE_ARGS}
+    cd "$BUILD_PATH"
+
+    if cmake --build . --target help 2>/dev/null | grep -wq "binary"; then
+        echo "[INFO] Start compile kernel binary."
+        for unit in "${UNITS[@]}"; do
+            local target="exe_compile_${unit}_out"
+            if cmake --build . --target help 2>/dev/null | grep -wq "${target}"; then
+                echo "[INFO] Compile kernel binary for ${unit}."
+                cmake --build . --target "${target}" -- ${VERBOSE} -j $THREAD_NUM || {
+                    echo "[ERROR] Kernel compile failed!" && exit 1
+                }
+            else
+                echo "[WARN] No compile target found for compute unit '${unit}', skipped."
+            fi
+        done
+    fi
+    cmake_build_if_exists "gen_bin_info_config"
+    echo "--------------- binary build end ---------------"
+}
+
+build_package() {
+    echo "--------------- build package start ---------------"
+    # Kernel archive merged into the opapi library; built first so the opapi
+    # link finds it. Excluded from "all" so that the ascendc ExternalProject
+    # builds it exactly once per clean build.
+    cmake_build_if_exists "faiss_topk_binary_flat_kernels"
+    cmake_build_if_exists "build_es_math"
+    cmake --build . --target package -- ${VERBOSE} -j $THREAD_NUM
+    echo "--------------- build package end ---------------"
+}
+
+usage() {
+    echo "Usage: $0 [OPTIONS]"
+    echo ""
+    echo "Options:"
+    echo "  --compute-unit=<value>   芯片类型 (默认: ascend910b)"
+    echo "                            支持分号分隔多个类型，如: --compute-unit=ascend910b;ascend950"
+    echo "                            合法类型: ${VALID_COMPUTE_UNITS[*]}"
+    echo "  --ops=<value>            comma-separated operator directories to compile"
+    echo "                            example: --ops=faiss_build_cagra,faiss_topk_cagra_rabitq"
+    echo "  --help                   显示此帮助信息"
+    echo ""
+    echo "也可以通过环境变量 COMPUTE_UNIT 传入: COMPUTE_UNIT=ascend950 $0"
+}
+
+parse_args() {
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --compute-unit=*)
+                COMPUTE_UNIT="${1#--compute-unit=}"
+                if [ -z "${COMPUTE_UNIT}" ]; then
+                    echo "[ERROR] --compute-unit= 后未指定芯片类型"
+                    usage
+                    exit 1
+                fi
+                shift
+                ;;
+            --compute-unit)
+                if [ -z "$2" ] || [ "${2#--}" != "$2" ]; then
+                    echo "[ERROR] --compute-unit 需要参数值"
+                    usage
+                    exit 1
+                fi
+                COMPUTE_UNIT="$2"
+                shift 2
+                ;;
+            --ops=*)
+                COMPILED_OPS="${1#--ops=}"
+                if [ -z "${COMPILED_OPS}" ]; then
+                    echo "[ERROR] --ops requires at least one operator directory"
+                    usage
+                    exit 1
+                fi
+                shift
+                ;;
+            --ops)
+                if [ -z "$2" ] || [ "${2#--}" != "$2" ]; then
+                    echo "[ERROR] --ops requires a comma-separated operator list"
+                    usage
+                    exit 1
+                fi
+                COMPILED_OPS="$2"
+                shift 2
+                ;;
+            --help)
+                usage
+                exit 0
+                ;;
+            *)
+                echo "[ERROR] 未知参数: $1"
+                usage
+                exit 1
+                ;;
+        esac
+    done
+}
+
+main() {
+    parse_args "$@"
+    validate_compute_unit "${COMPUTE_UNIT}"
+    echo "[INFO] COMPUTE_UNIT = ${COMPUTE_UNIT}"
+    assemble_cmake_args
+    clean
+    setup_opp_sandbox
+    cmake_init
+    build_binary
+    build_package
+}
+
+main "$@"

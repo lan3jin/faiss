@@ -1,0 +1,729 @@
+diff --git a/build/docker/milvus/openeuler/Dockerfile b/build/docker/milvus/openeuler/Dockerfile
+new file mode 100644
+index 0000000000000000000000000000000000000000..89c7b916f3a846e12097342ba433fdea8b618538
+--- /dev/null
++++ b/build/docker/milvus/openeuler/Dockerfile
+@@ -0,0 +1,179 @@
++# syntax=docker/dockerfile:1.7
++
++# The CANN image is the build toolchain. The final stage starts from plain
++# openEuler and receives only Milvus, its resolved libraries, CANN runtime
++# libraries/OPP metadata, and the Faiss-NPU faiss_npu_math package.
++ARG CANN_IMAGE=swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.2.0-910b-openeuler24.03-py3.12
++ARG BASE_IMAGE=openeuler/openeuler:24.03-lts
++
++FROM ${CANN_IMAGE} AS builder
++
++ARG TARGETARCH=arm64
++ARG GO_VERSION=1.24.6
++ARG COMPUTE_UNIT=ascend910b
++ARG BUILD_JOBS=16
++
++USER root
++SHELL ["/bin/bash", "-o", "pipefail", "-c"]
++
++RUN [[ "${BUILD_JOBS}" =~ ^([89]|[12][0-9]|3[0-2])$ ]]
++
++RUN dnf install -y \
++        autoconf automake ccache cmake curl findutils gcc gcc-c++ gcc-gfortran \
++        git libaio-devel libatomic libstdc++-static libtool libuuid-devel m4 make ninja-build \
++        openblas-devel openssl-devel patch perl-IPC-Cmd pkgconf-pkg-config \
++        python3-pip tar unzip wget which zip && \
++    dnf clean all
++
++RUN python3 -m pip install --no-cache-dir conan==1.64.1 && \
++    mkdir -p /usr/local/go && \
++    curl -fsSL --retry 5 \
++        "https://go.dev/dl/go${GO_VERSION}.linux-${TARGETARCH}.tar.gz" | \
++        tar --strip-components=1 -xz -C /usr/local/go && \
++    curl -fsSL --retry 5 https://sh.rustup.rs | \
++        sh -s -- --default-toolchain=1.83 -y
++
++ENV PATH=/root/.cargo/bin:/usr/local/go/bin:/usr/local/bin:${PATH}
++ENV ASCEND_HOME_PATH=/usr/local/Ascend/ascend-toolkit/latest
++ENV ASCEND_TOOLKIT_HOME=/usr/local/Ascend/ascend-toolkit/latest
++ENV KNOWHERE_SOURCE_DIR=/workspace/knowhere
++ENV FAISS_NPU_SOURCE_DIR=/workspace/faiss-npu
++ENV MILVUS_WITH_FAISS_NPU=ON
++ENV ASCEND_CUSTOM_OPP_PATH=/opt/faiss-npu/opp/vendors/faiss_npu_math
++ENV CONAN_REQUEST_TIMEOUT=600
++ENV CONAN_RETRY=5
++ENV CONAN_RETRY_WAIT=10
++ENV CONAN_CPU_COUNT=${BUILD_JOBS}
++ENV CARGO_BUILD_JOBS=${BUILD_JOBS}
++ENV CMAKE_BUILD_PARALLEL_LEVEL=${BUILD_JOBS}
++ENV CCACHE_DIR=/root/.cache/ccache
++ENV CXXFLAGS=-Wno-error=address
++
++WORKDIR /workspace/milvus
++COPY internal/core/conanfile.py internal/core/conanfile.py
++# 普通源码修改不使固定 Conan 依赖层失效。
++RUN (conan remote update default-conan-local \
++        https://milvus01.jfrog.io/artifactory/api/conan/default-conan-local || \
++     conan remote add default-conan-local \
++        https://milvus01.jfrog.io/artifactory/api/conan/default-conan-local) && \
++    conan install internal/core \
++        --install-folder cmake_build/conan \
++        --build=missing \
++        -s compiler.version="$(gcc -dumpversion)" \
++        -s compiler.libcxx=libstdc++11 \
++        -s build_type=Release \
++        -r default-conan-local && \
++    test -f cmake_build/conan/conanbuildinfo.cmake
++
++WORKDIR /workspace
++COPY --from=faiss_npu_source faiss/npu/ops /workspace/faiss-npu/faiss/npu/ops
++
++RUN cd /workspace/faiss-npu/faiss/npu/ops && \
++    COMPUTE_UNIT="${COMPUTE_UNIT}" \
++    COMPILED_OPS=faiss_dist_flat_extrema_fp32 \
++        bash ops_build.sh && \
++    package=$(find build_out -maxdepth 1 -type f \
++        -name 'ops_faiss_npu_aarch64.run' -print -quit) && \
++    test -n "${package}" && \
++    mkdir -p /opt/faiss-npu/opp && \
++    "${package}" --install-path=/opt/faiss-npu/opp && \
++    test -f "${ASCEND_CUSTOM_OPP_PATH}/op_api/lib/libfaiss_npu_opapi.so" && \
++    test -z "$(find /opt/faiss-npu/opp -type f -name '*.om' -print -quit)"
++
++COPY . /workspace/milvus
++COPY --from=knowhere_source . /workspace/knowhere
++COPY --from=faiss_npu_source . /workspace/faiss-npu
++
++RUN test -f /workspace/knowhere/cmake/libs/libfaiss_npu.cmake && \
++    test -f /workspace/knowhere/src/index/ascend/ascend_flat.cc && \
++    test -f /workspace/faiss-npu/faiss/npu/ops/op_impl/faiss_dist_flat_extrema_fp32/CMakeLists.txt && \
++    test -f "${ASCEND_HOME_PATH}/include/acl/acl.h"
++
++WORKDIR /workspace/milvus
++RUN --mount=type=cache,id=milvus-2.5.19-${TARGETARCH}-go-${GO_VERSION}-mod,target=/root/go/pkg/mod,sharing=locked \
++    --mount=type=cache,id=milvus-2.5.19-${TARGETARCH}-go-${GO_VERSION}-build,target=/root/.cache/go-build,sharing=locked \
++    make generated-proto-without-cpp && \
++    test -f internal/core/src/pb/schema.pb.cc && \
++    test -f internal/core/src/pb/schema.pb.h
++
++RUN --mount=type=cache,id=milvus-2.5.19-${TARGETARCH}-cargo-1.83-registry,target=/root/.cargo/registry,sharing=locked \
++    --mount=type=cache,id=milvus-2.5.19-${TARGETARCH}-cargo-1.83-git,target=/root/.cargo/git,sharing=locked \
++    --mount=type=cache,id=milvus-2.5.19-${TARGETARCH}-cargo-1.83-target,target=/workspace/milvus/cmake_build/thirdparty/tantivy,sharing=locked \
++    --mount=type=cache,id=milvus-2.5.19-${TARGETARCH}-ccache,target=/root/.cache/ccache,sharing=locked \
++    cmake -S internal/core -B cmake_build \
++        -DCMAKE_INSTALL_PREFIX=/workspace/milvus/internal/core/output \
++        -DCMAKE_BUILD_TYPE=Release \
++        -DBUILD_UNIT_TEST=OFF \
++        -DMILVUS_GPU_VERSION=OFF \
++        -DEMBEDDED_MILVUS=OFF \
++        -DBUILD_DISK_ANN=OFF \
++        -DUSE_ASAN=OFF \
++        -DUSE_DYNAMIC_SIMD=ON \
++        -DUSE_OPENDAL=OFF \
++        -DINDEX_ENGINE=knowhere \
++        -DENABLE_GCP_NATIVE=OFF \
++        -DCMAKE_LIBRARY_ARCHITECTURE="$(uname -m)" \
++        -DMILVUS_WITH_FAISS_NPU=ON \
++        -DKNOWHERE_SOURCE_DIR="${KNOWHERE_SOURCE_DIR}" \
++        -DFAISS_NPU_SOURCE_DIR="${FAISS_NPU_SOURCE_DIR}" && \
++    cmake --build cmake_build --target milvus_core -j "${BUILD_JOBS}" && \
++    cmake --install cmake_build
++
++RUN --mount=type=cache,id=milvus-2.5.19-${TARGETARCH}-go-${GO_VERSION}-mod,target=/root/go/pkg/mod,sharing=locked \
++    --mount=type=cache,id=milvus-2.5.19-${TARGETARCH}-go-${GO_VERSION}-build,target=/root/.cache/go-build,sharing=locked \
++    core_lib_dir= && \
++    for candidate in internal/core/output/lib internal/core/output/lib64; do \
++        if test -f "${candidate}/libmilvus_core.so"; then core_lib_dir=${candidate}; break; fi; \
++    done && \
++    test -n "${core_lib_dir}" && \
++    export LD_LIBRARY_PATH="/workspace/milvus/${core_lib_dir}:${ASCEND_HOME_PATH}/lib64:${ASCEND_CUSTOM_OPP_PATH}/op_api/lib:${LD_LIBRARY_PATH}" && \
++    make build-go && \
++    test -x bin/milvus && \
++    ldd_output=$(ldd -r bin/milvus) && \
++    printf '%s\n' "${ldd_output}" && \
++    ! grep -E 'not found|undefined symbol' <<<"${ldd_output}" && \
++    mkdir -p /opt/milvus/bin /opt/milvus/lib /opt/milvus/configs && \
++    mkdir -p /opt/cann/lib64/plugin && \
++    mkdir -p internal/core/output/lib internal/core/output/lib64 && \
++    cp bin/milvus /opt/milvus/bin/milvus && \
++    cp -a configs/. /opt/milvus/configs/ && \
++    find internal/core/output/lib internal/core/output/lib64 \
++        -maxdepth 1 \( -type f -o -type l \) -name '*.so*' \
++        -exec cp -a '{}' /opt/milvus/lib/ \; && \
++    ldd bin/milvus | awk '$3 ~ /^\/root\/\.conan\// {print $3}' | sort -u | \
++        while read -r library; do cp -L "${library}" /opt/milvus/lib/; done && \
++    for target in bin/milvus "${ASCEND_CUSTOM_OPP_PATH}/op_api/lib/libfaiss_npu_opapi.so"; do \
++        ldd "${target}"; \
++    done | awk '$3 ~ /^\/usr\/local\/Ascend\/(ascend-toolkit\/latest|cann-[^\/]+)\/lib64\// {print $3}' | \
++        sort -u | while read -r library; do cp -L "${library}" /opt/cann/lib64/; done && \
++    cp -a "${ASCEND_HOME_PATH}/lib64/plugin/opskernel" /opt/cann/lib64/plugin/ && \
++    cp -a "${ASCEND_HOME_PATH}/lib64/plugin/nnengine" /opt/cann/lib64/plugin/ && \
++    test -f /opt/milvus/lib/libmilvus_core.so && \
++    test -n "$(find /opt/cann/lib64 -maxdepth 1 -type f -print -quit)"
++
++FROM ${BASE_IMAGE} AS runtime
++
++USER root
++RUN dnf install -y ca-certificates curl libaio libatomic libgfortran libgomp \
++        openblas openssl-libs && \
++    dnf clean all
++
++COPY --from=builder /opt/milvus/ /milvus/
++COPY --from=builder /opt/cann/lib64/ \
++    /usr/local/Ascend/ascend-toolkit/latest/lib64/
++COPY --from=builder /usr/local/Ascend/ascend-toolkit/latest/opp/built-in/ \
++    /usr/local/Ascend/ascend-toolkit/latest/opp/built-in/
++COPY --from=builder /opt/faiss-npu/opp/vendors/faiss_npu_math/ \
++    /opt/faiss-npu/opp/vendors/faiss_npu_math/
++
++ENV PATH=/milvus/bin:${PATH}
++ENV ASCEND_HOME_PATH=/usr/local/Ascend/ascend-toolkit/latest
++ENV ASCEND_TOOLKIT_HOME=/usr/local/Ascend/ascend-toolkit/latest
++ENV ASCEND_OPP_PATH=/usr/local/Ascend/ascend-toolkit/latest/opp
++ENV ASCEND_CUSTOM_OPP_PATH=/opt/faiss-npu/opp/vendors/faiss_npu_math
++ENV LD_LIBRARY_PATH=/milvus/lib:/usr/local/Ascend/ascend-toolkit/latest/lib64:/usr/local/Ascend/ascend-toolkit/latest/lib64/plugin/opskernel:/usr/local/Ascend/ascend-toolkit/latest/lib64/plugin/nnengine:/opt/faiss-npu/opp/vendors/faiss_npu_math/op_api/lib:/usr/local/Ascend/driver/lib64:/usr/local/Ascend/driver/lib64/common:/usr/local/Ascend/driver/lib64/driver
++ENV LD_PRELOAD=/milvus/lib/libjemalloc.so
++ENV MALLOC_CONF=background_thread:true
++
++WORKDIR /milvus
++ENTRYPOINT ["/milvus/bin/milvus"]
+diff --git a/build/docker/milvus/openeuler/Dockerfile.dockerignore b/build/docker/milvus/openeuler/Dockerfile.dockerignore
+new file mode 100644
+index 0000000000000000000000000000000000000000..e7516744ea8ddcd5c808b816ab455af06df11f6c
+--- /dev/null
++++ b/build/docker/milvus/openeuler/Dockerfile.dockerignore
+@@ -0,0 +1,6 @@
++# 保留仓库默认排除项；本镜像从源码构建，不复制宿主机产物。
++cmake_build
++.git
++.docker
++bin
++internal/core/output
+diff --git a/client/index/ascend.go b/client/index/ascend.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..5fe64681ba257f09688844ad998570cc501e4944
+--- /dev/null
++++ b/client/index/ascend.go
+@@ -0,0 +1,43 @@
++// Licensed to the LF AI & Data foundation under one
++// or more contributor license agreements. See the NOTICE file
++// distributed with this work for additional information
++// regarding copyright ownership. The ASF licenses this file
++// to you under the Apache License, Version 2.0 (the
++// "License"); you may not use this file except in compliance
++// with the License. You may obtain a copy of the License at
++//
++//     http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++package index
++
++var _ Index = IndexAscendFlat{}
++
++// IndexAscendFlat is the FP32 Ascend Faiss-NPU Flat index definition.
++type IndexAscendFlat struct {
++	baseIndex
++}
++
++// Params returns the index construction parameters.
++func (idx IndexAscendFlat) Params() map[string]string {
++	return map[string]string{
++		MetricTypeKey: string(idx.metricType),
++		IndexTypeKey:  string(AscendFlat),
++	}
++}
++
++// NewIndexAscendFlat creates an ASCEND_FLAT index definition.
++func NewIndexAscendFlat(metricType MetricType) Index {
++	return IndexAscendFlat{
++		baseIndex: baseIndex{
++			name:       "AscendFlat",
++			metricType: metricType,
++			indexType:  AscendFlat,
++		},
++	}
++}
+diff --git a/client/index/ascend_test.go b/client/index/ascend_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..5982e72b28158660d481117f3e286a21f36ea5e0
+--- /dev/null
++++ b/client/index/ascend_test.go
+@@ -0,0 +1,35 @@
++// Licensed to the LF AI & Data foundation under one
++// or more contributor license agreements. See the NOTICE file
++// distributed with this work for additional information
++// regarding copyright ownership. The ASF licenses this file
++// to you under the Apache License, Version 2.0 (the
++// "License"); you may not use this file except in compliance
++// with the License. You may obtain a copy of the License at
++//
++//     http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++package index
++
++import (
++	"testing"
++
++	"github.com/stretchr/testify/require"
++)
++
++func TestNewIndexAscendFlat(t *testing.T) {
++	for _, metric := range []MetricType{"L2", "IP"} {
++		idx := NewIndexAscendFlat(metric)
++		require.Equal(t, "AscendFlat", idx.Name())
++		require.Equal(t, AscendFlat, idx.IndexType())
++		require.Equal(t, map[string]string{
++			MetricTypeKey: string(metric),
++			IndexTypeKey:  string(AscendFlat),
++		}, idx.Params())
++	}
++}
+diff --git a/client/index/common.go b/client/index/common.go
+index 654c42239da657d12bdf7bf81ba2f24987817f0e..0af85306da0cf72eaaca1403b322c96cd203aa41 100644
+--- a/client/index/common.go
++++ b/client/index/common.go
+@@ -66,4 +66,6 @@ const (
+ 	Inverted IndexType = "INVERTED"
+ 	BITMAP   IndexType = "BITMAP"
+ 	RTREE    IndexType = "RTREE"
++
++	AscendFlat IndexType = "ASCEND_FLAT"
+ )
+diff --git a/deployments/docker/ascend/README.md b/deployments/docker/ascend/README.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..278ac89848d011dc43c651b68799daaa7c675a11
+--- /dev/null
++++ b/deployments/docker/ascend/README.md
+@@ -0,0 +1,68 @@
++# Ascend Faiss-NPU standalone
++
++本目录提供 Milvus/Knowhere 内嵌 Faiss 的 Ascend Faiss-NPU standalone 运行配置。`docker-compose.yml` 是纯 runtime 配置，不要求源码路径；联网源码构建通过同目录的 `docker-compose.build.yml` 显式叠加。
++
++## 前置条件
++
++- 目标主机需要可用的 Docker Compose，并且具备匹配的 arm64、CANN 9.2.0/Ascend910B 运行环境。
++- standalone 仍需要 CANN、Ascend driver 和设备节点挂载。镜像加载只准备镜像，不是 NPU 验收，也不能替代后续 Docker E2E 验证。
++- 运行镜像必须是同一候选源码、同一 arm64/CANN910B 版本生成的最终 C2 Milvus 镜像，并包含 Faiss-NPU custom operator（`faiss_npu_math`）。不能用不相符的通用 Milvus 镜像替代。
++- etcd 与 MinIO 使用 Compose 中固定的镜像版本；本地预置时也必须准备这两个版本。
++
++## 联网环境：源码构建
++
++联网环境可使用现有 Dockerfile 构建最终 C2 镜像。先设置两个源码目录，再合并两个 Compose 文件执行 build；运行时只使用 base 文件：
++
++```sh
++cd deployments/docker/ascend
++export KNOWHERE_SOURCE_DIR=/path/to/knowhere
++export FAISS_NPU_SOURCE_DIR=/path/to/faiss-npu
++docker compose \
++  -f docker-compose.yml \
++  -f docker-compose.build.yml \
++  build standalone
++docker compose -f docker-compose.yml up -d
++```
++
++`docker-compose.build.yml` 只承载现有 `standalone.build` 的 context、additional contexts 和 args；其中的源码路径和构建参数仍由环境变量提供。此路径依赖联网获取基础镜像及构建所需内容，不是离线源码构建方案。
++
++## 本地预置：加载最终 C2 镜像
++
++本地无网运行只支持预置完整最终产物：一个包含 `faiss_npu_math` 的 C2 Milvus image，加上 Compose 中固定版本的 etcd 和 MinIO。镜像应从与目标相同的候选源码及 arm64/CANN910B 构建环境导出；不要把 cache 命中或静态配置检查称为 Docker E2E PASS。
++
++在有镜像的源端，将三个镜像保存到一个 tar：
++
++```sh
++set -eu
++MILVUS_IMAGE=${MILVUS_FAISS_NPU_IMAGE:-milvus-faiss-npu:2.5.19}
++IMAGE_TAR=./milvus-faiss-npu-c2-images.tar
++docker image save \
++  --output "$IMAGE_TAR" \
++  "$MILVUS_IMAGE" \
++  quay.io/coreos/etcd:v3.5.18 \
++  minio/minio:RELEASE.2024-05-28T17-19-04Z
++```
++
++把 tar 传到目标主机并加载（路径仅为示例）：
++
++```sh
++set -eu
++IMAGE_TAR=/path/to/milvus-faiss-npu-c2-images.tar
++docker image load --input "$IMAGE_TAR"
++```
++
++加载后确认 `MILVUS_FAISS_NPU_IMAGE` 与源端保存的 C2 镜像标签一致，并在目标主机执行：
++
++```sh
++cd deployments/docker/ascend
++IMAGE_PULL_POLICY=never \
++  docker compose -f docker-compose.yml up -d --no-build --pull never
++```
++
++`IMAGE_PULL_POLICY=never` 与 `--pull never` 会禁止拉取；缺少任一所需镜像时命令应直接失败，不会静默联网补拉。不要使用 `docker-compose.build.yml` 或设置源码目录来替代预置镜像路径，也不支持从任意原始依赖包在无网环境完整构建源码。
++
++停止服务时请保留测试数据，避免使用 `docker compose down -v`；如需清理容器，使用不带 `-v` 的停止/卸载方式并保留 `volumes/`。
++
++## 验收边界
++
++本目录只提供 runtime 与联网 build 的 Compose 配置，不新增运行脚本。C5 的 `review.env`/`review.sh` 仍是后续评审的唯一入口；镜像 load、cache 命中和 Compose 静态检查都不构成 NPU 或 Docker E2E PASS。
+diff --git a/deployments/docker/ascend/docker-compose.build.yml b/deployments/docker/ascend/docker-compose.build.yml
+new file mode 100644
+index 0000000000000000000000000000000000000000..2dbe0246b11e2a61c49b94ab3f5582c52daf7841
+--- /dev/null
++++ b/deployments/docker/ascend/docker-compose.build.yml
+@@ -0,0 +1,14 @@
++services:
++  standalone:
++    build:
++      context: ../../..
++      dockerfile: build/docker/milvus/openeuler/Dockerfile
++      additional_contexts:
++        knowhere_source: ${KNOWHERE_SOURCE_DIR:?set KNOWHERE_SOURCE_DIR}
++        faiss_npu_source: ${FAISS_NPU_SOURCE_DIR:?set FAISS_NPU_SOURCE_DIR}
++      args:
++        BASE_IMAGE: ${BASE_IMAGE:-openeuler/openeuler:24.03-lts}
++        CANN_IMAGE: ${CANN_IMAGE:-swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.2.0-910b-openeuler24.03-py3.12}
++        COMPUTE_UNIT: ${COMPUTE_UNIT:-ascend910b}
++        BUILD_JOBS: ${BUILD_JOBS:-16}
++        TARGETARCH: arm64
+diff --git a/deployments/docker/ascend/docker-compose.yml b/deployments/docker/ascend/docker-compose.yml
+new file mode 100644
+index 0000000000000000000000000000000000000000..8374b41414035b3cba9c6599f746c617a1236451
+--- /dev/null
++++ b/deployments/docker/ascend/docker-compose.yml
+@@ -0,0 +1,89 @@
++services:
++  etcd:
++    container_name: milvus-faiss-npu-etcd
++    image: quay.io/coreos/etcd:v3.5.18
++    pull_policy: ${IMAGE_PULL_POLICY:-missing}
++    environment:
++      ETCD_AUTO_COMPACTION_MODE: revision
++      ETCD_AUTO_COMPACTION_RETENTION: "1000"
++      ETCD_QUOTA_BACKEND_BYTES: "4294967296"
++      ETCD_SNAPSHOT_COUNT: "50000"
++    volumes:
++      - ${DOCKER_VOLUME_DIRECTORY:-.}/volumes/etcd:/etcd
++    command: >-
++      etcd -advertise-client-urls=http://etcd:2379
++      -listen-client-urls http://0.0.0.0:2379 --data-dir /etcd
++    healthcheck:
++      test: ["CMD", "etcdctl", "endpoint", "health"]
++      interval: 30s
++      timeout: 20s
++      retries: 3
++
++  minio:
++    container_name: milvus-faiss-npu-minio
++    image: minio/minio:RELEASE.2024-05-28T17-19-04Z
++    pull_policy: ${IMAGE_PULL_POLICY:-missing}
++    environment:
++      MINIO_ACCESS_KEY: minioadmin
++      MINIO_SECRET_KEY: minioadmin
++    volumes:
++      - ${DOCKER_VOLUME_DIRECTORY:-.}/volumes/minio:/minio_data
++    command: minio server /minio_data
++    healthcheck:
++      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
++      interval: 30s
++      timeout: 20s
++      retries: 3
++
++  standalone:
++    container_name: milvus-faiss-npu-standalone
++    image: ${MILVUS_FAISS_NPU_IMAGE:-milvus-faiss-npu:2.5.19}
++    pull_policy: ${IMAGE_PULL_POLICY:-missing}
++    command: ["run", "standalone"]
++    security_opt:
++      - seccomp:unconfined
++    environment:
++      ETCD_ENDPOINTS: etcd:2379
++      MINIO_ADDRESS: minio:9000
++      ASCEND_RT_VISIBLE_DEVICES: ${ASCEND_PHYSICAL_DEVICE_ID:-0}
++      ASCEND_CUSTOM_OPP_PATH: /opt/faiss-npu/opp/vendors/faiss_npu_math
++    devices:
++      - /dev/davinci${ASCEND_PHYSICAL_DEVICE_ID:-0}:/dev/davinci${ASCEND_PHYSICAL_DEVICE_ID:-0}
++      - /dev/davinci_manager:/dev/davinci_manager
++      - /dev/devmm_svm:/dev/devmm_svm
++      - /dev/hisi_hdc:/dev/hisi_hdc
++    volumes:
++      - ${DOCKER_VOLUME_DIRECTORY:-.}/volumes/milvus:/var/lib/milvus
++      - type: bind
++        source: ${ASCEND_DRIVER_DIR:-/usr/local/Ascend/driver}
++        target: /usr/local/Ascend/driver
++        read_only: true
++        bind:
++          create_host_path: false
++      - type: bind
++        source: ${ASCEND_INSTALL_INFO:-/etc/ascend_install.info}
++        target: /etc/ascend_install.info
++        read_only: true
++        bind:
++          create_host_path: false
++    healthcheck:
++      test:
++        - CMD-SHELL
++        - >-
++          test -f /opt/faiss-npu/opp/vendors/faiss_npu_math/op_api/lib/libfaiss_npu_opapi.so &&
++          test -d /usr/local/Ascend/driver/lib64 &&
++          curl -f http://localhost:9091/healthz
++      interval: 30s
++      start_period: 120s
++      timeout: 20s
++      retries: 5
++    ports:
++      - "19530:19530"
++      - "9091:9091"
++    depends_on:
++      - etcd
++      - minio
++
++networks:
++  default:
++    name: milvus-faiss-npu
+diff --git a/internal/core/CMakeLists.txt b/internal/core/CMakeLists.txt
+index a695151b99f50b85c5dbb903de6aa441ba46b908..b71ee6b22694e211557d1b8909ce96eb37da2112 100644
+--- a/internal/core/CMakeLists.txt
++++ b/internal/core/CMakeLists.txt
+@@ -107,6 +107,13 @@ include( BuildUtils )
+ include( DefineOptions )
+ using_ccache_if_defined(MILVUS_USE_CCACHE)
+ 
++if ( MILVUS_WITH_FAISS_NPU )
++    if ( MILVUS_GPU_VERSION )
++        message(FATAL_ERROR "MILVUS_WITH_FAISS_NPU cannot be combined with MILVUS_GPU_VERSION")
++    endif ()
++    message(STATUS "Building Milvus with embedded Ascend Faiss-NPU Flat support")
++endif ()
++
+ include( ExternalProject )
+ include( GNUInstallDirs )
+ include( FetchContent )
+diff --git a/internal/core/cmake/DefineOptions.cmake b/internal/core/cmake/DefineOptions.cmake
+index 0b57ee97ef32b65e5cf9f42cc594fbb233b8ae33..8afdd16215ddea0ca4337745a9bba7e041b330dc 100644
+--- a/internal/core/cmake/DefineOptions.cmake
++++ b/internal/core/cmake/DefineOptions.cmake
+@@ -44,6 +44,7 @@ endmacro()
+ set_option_category("Milvus Build Option")
+ 
+ define_option(MILVUS_GPU_VERSION "Build GPU version" OFF)
++define_option(MILVUS_WITH_FAISS_NPU "Build with embedded Ascend Faiss-NPU Flat support" OFF)
+ 
+ #----------------------------------------------------------------------
+ set_option_category("Thirdparty")
+diff --git a/internal/core/thirdparty/knowhere/CMakeLists.txt b/internal/core/thirdparty/knowhere/CMakeLists.txt
+index 119ca38ebe1e5850dca543788222d16436bb1885..a7580a01eeec7d560593f0e5937c48c19181d7cd 100644
+--- a/internal/core/thirdparty/knowhere/CMakeLists.txt
++++ b/internal/core/thirdparty/knowhere/CMakeLists.txt
+@@ -38,14 +38,53 @@ if ( MILVUS_GPU_VERSION STREQUAL "ON" )
+     set(WITH_CUVS ON CACHE BOOL "" FORCE )
+ endif ()
+ 
++set(KNOWHERE_SOURCE_DIR "" CACHE PATH "Local Knowhere source tree")
++if (NOT KNOWHERE_SOURCE_DIR AND DEFINED ENV{KNOWHERE_SOURCE_DIR})
++    set(KNOWHERE_SOURCE_DIR "$ENV{KNOWHERE_SOURCE_DIR}" CACHE PATH
++        "Local Knowhere source tree" FORCE)
++endif ()
++
++set(FAISS_NPU_SOURCE_DIR "" CACHE PATH "Local Ascend Faiss-NPU source tree")
++if (NOT FAISS_NPU_SOURCE_DIR AND DEFINED ENV{FAISS_NPU_SOURCE_DIR})
++    set(FAISS_NPU_SOURCE_DIR "$ENV{FAISS_NPU_SOURCE_DIR}" CACHE PATH
++        "Local Ascend Faiss-NPU source tree" FORCE)
++endif ()
++
++if (MILVUS_WITH_FAISS_NPU)
++    if (NOT KNOWHERE_SOURCE_DIR OR
++        NOT EXISTS "${KNOWHERE_SOURCE_DIR}/CMakeLists.txt" OR
++        NOT EXISTS "${KNOWHERE_SOURCE_DIR}/cmake/libs/libfaiss_npu.cmake" OR
++        NOT EXISTS "${KNOWHERE_SOURCE_DIR}/src/index/ascend/ascend_flat.cc")
++        message(FATAL_ERROR
++                "MILVUS_WITH_FAISS_NPU requires KNOWHERE_SOURCE_DIR with the Knowhere Faiss-NPU adapter")
++    endif ()
++    if (NOT FAISS_NPU_SOURCE_DIR OR
++        NOT EXISTS "${FAISS_NPU_SOURCE_DIR}/faiss/npu/ops/op_impl/faiss_dist_flat_extrema_fp32/CMakeLists.txt")
++        message(FATAL_ERROR
++                "MILVUS_WITH_FAISS_NPU requires FAISS_NPU_SOURCE_DIR with the Faiss-NPU Flat distance operator source")
++    endif ()
++    set(WITH_FAISS_NPU ON CACHE BOOL "Build embedded Ascend Faiss-NPU Flat" FORCE)
++else ()
++    set(WITH_FAISS_NPU OFF CACHE BOOL "Build embedded Ascend Faiss-NPU Flat" FORCE)
++endif ()
++
+ set( CMAKE_PREFIX_PATH ${CONAN_BOOST_ROOT} )
+-FetchContent_Declare(
+-        knowhere
+-        GIT_REPOSITORY  ${GIT_REPOSITORY}
+-        GIT_TAG         ${KNOWHERE_VERSION}
+-        SOURCE_DIR      ${CMAKE_CURRENT_BINARY_DIR}/knowhere-src
+-        BINARY_DIR      ${CMAKE_CURRENT_BINARY_DIR}/knowhere-build
+-        DOWNLOAD_DIR    ${THIRDPARTY_DOWNLOAD_PATH} )
++if (KNOWHERE_SOURCE_DIR)
++    message(STATUS "Knowhere local source: ${KNOWHERE_SOURCE_DIR}")
++    FetchContent_Declare(
++            knowhere
++            SOURCE_DIR      ${KNOWHERE_SOURCE_DIR}
++            BINARY_DIR      ${CMAKE_CURRENT_BINARY_DIR}/knowhere-build
++            DOWNLOAD_DIR    ${THIRDPARTY_DOWNLOAD_PATH} )
++else ()
++    FetchContent_Declare(
++            knowhere
++            GIT_REPOSITORY  ${GIT_REPOSITORY}
++            GIT_TAG         ${KNOWHERE_VERSION}
++            SOURCE_DIR      ${CMAKE_CURRENT_BINARY_DIR}/knowhere-src
++            BINARY_DIR      ${CMAKE_CURRENT_BINARY_DIR}/knowhere-build
++            DOWNLOAD_DIR    ${THIRDPARTY_DOWNLOAD_PATH} )
++endif ()
+ 
+ FetchContent_GetProperties( knowhere )
+ if ( NOT knowhere_POPULATED )
+diff --git a/internal/util/indexparamcheck/ascend_flat_checker_test.go b/internal/util/indexparamcheck/ascend_flat_checker_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..1ef9470382b14cf56574b6e7e2428086f6895ec6
+--- /dev/null
++++ b/internal/util/indexparamcheck/ascend_flat_checker_test.go
+@@ -0,0 +1,54 @@
++// Licensed to the LF AI & Data foundation under one
++// or more contributor license agreements. See the NOTICE file
++// distributed with this work for additional information
++// regarding copyright ownership. The ASF licenses this file
++// to you under the Apache License, Version 2.0 (the
++// "License"); you may not use this file except in compliance
++// with the License. You may obtain a copy of the License at
++//
++//     http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++package indexparamcheck
++
++import (
++	"os"
++	"testing"
++
++	"github.com/stretchr/testify/require"
++
++	"github.com/milvus-io/milvus-proto/go-api/v2/schemapb"
++	"github.com/milvus-io/milvus/pkg/v2/common"
++)
++
++func TestAscendFlatIndexParams(t *testing.T) {
++	if os.Getenv("MILVUS_FAISS_NPU_TESTS") != "1" {
++		t.Skip("set MILVUS_FAISS_NPU_TESTS=1 for a Faiss-NPU-enabled Milvus core")
++	}
++
++	checker, err := GetIndexCheckerMgrInstance().GetChecker(IndexAscendFlat)
++	require.NoError(t, err)
++
++	floatField := &schemapb.FieldSchema{DataType: schemapb.DataType_FloatVector}
++	require.NoError(t, checker.CheckValidDataType(IndexAscendFlat, floatField))
++	require.Error(t, checker.CheckValidDataType(IndexAscendFlat,
++		&schemapb.FieldSchema{DataType: schemapb.DataType_BinaryVector}))
++
++	for _, metric := range []string{"L2", "IP"} {
++		require.NoError(t, checker.CheckTrain(schemapb.DataType_FloatVector, map[string]string{
++			common.IndexTypeKey: IndexAscendFlat,
++			Metric:              metric,
++			DIM:                 "2",
++		}))
++	}
++	require.Error(t, checker.CheckTrain(schemapb.DataType_FloatVector, map[string]string{
++		common.IndexTypeKey: IndexAscendFlat,
++		Metric:              "COSINE",
++		DIM:                 "2",
++	}))
++}
+diff --git a/internal/util/indexparamcheck/index_type.go b/internal/util/indexparamcheck/index_type.go
+index 92fcf5256c35b579fc44edd734f37f9a8e5f4a5d..6de9fdd21a35aa6819ebda14f7dceeae6d01974c 100644
+--- a/internal/util/indexparamcheck/index_type.go
++++ b/internal/util/indexparamcheck/index_type.go
+@@ -36,6 +36,8 @@ const (
+ 	IndexRTREE    IndexType = "RTREE"
+ 
+ 	AutoIndex IndexType = "AUTOINDEX"
++
++	IndexAscendFlat IndexType = "ASCEND_FLAT"
+ )
+ 
+ func IsScalarIndexType(indexType IndexType) bool {
+diff --git a/scripts/3rdparty_build.sh b/scripts/3rdparty_build.sh
+index 401bc87ca9cd4dfb9c92cdf5ef637591f347f764..ccdfabb0cd28e17fd32e60bfadb86631e53beb89 100644
+--- a/scripts/3rdparty_build.sh
++++ b/scripts/3rdparty_build.sh
+@@ -49,7 +49,22 @@ fi
+ source ${ROOT_DIR}/scripts/setenv.sh
+ pushd ${BUILD_OUTPUT_DIR}
+ 
++if [[ "${MILVUS_WITH_FAISS_NPU:-OFF}" == "ON" ]]; then
++  if [[ -z "${KNOWHERE_SOURCE_DIR:-}" ||
++        ! -f "${KNOWHERE_SOURCE_DIR}/cmake/libs/libfaiss_npu.cmake" ||
++        ! -f "${KNOWHERE_SOURCE_DIR}/src/index/ascend/ascend_flat.cc" ]]; then
++    echo "KNOWHERE_SOURCE_DIR must contain the Knowhere Faiss-NPU adapter when MILVUS_WITH_FAISS_NPU=ON"
++    exit 1
++  fi
++  if [[ -z "${FAISS_NPU_SOURCE_DIR:-}" ||
++        ! -f "${FAISS_NPU_SOURCE_DIR}/faiss/npu/ops/op_impl/faiss_dist_flat_extrema_fp32/CMakeLists.txt" ]]; then
++    echo "FAISS_NPU_SOURCE_DIR must contain the Faiss-NPU Flat distance operator source when MILVUS_WITH_FAISS_NPU=ON"
++    exit 1
++  fi
++fi
++
+ export CONAN_REVISIONS_ENABLED=1
++export CONAN_CPU_COUNT="${CONAN_CPU_COUNT:-16}"
+ export CXXFLAGS="-Wno-error=address -Wno-error=deprecated-declarations"
+ export CFLAGS="-Wno-error=address -Wno-error=deprecated-declarations"
+ 
+@@ -63,16 +78,18 @@ fi
+ unameOut="$(uname -s)"
+ case "${unameOut}" in
+   Darwin*)
+-    conan install ${CPP_SRC_DIR} --install-folder conan --build=missing -s compiler=clang -s compiler.version=${llvm_version} -s compiler.libcxx=libc++ -s compiler.cppstd=17 -r default-conan-local -u || { echo 'conan install failed'; exit 1; }
++    conan install ${CPP_SRC_DIR} --install-folder conan --build=missing -s compiler=clang -s compiler.version=${llvm_version} -s compiler.libcxx=libc++ -s compiler.cppstd=17 -r default-conan-local || { echo 'conan install failed'; exit 1; }
+     ;;
+   Linux*)
+     echo "Running on ${OS_NAME}"
+-    export CPU_TARGET=avx
++    if [[ "$(uname -m)" == "x86_64" ]]; then
++      export CPU_TARGET="${CPU_TARGET:-avx}"
++    fi
+     GCC_VERSION=`gcc -dumpversion`
+     if [[ `gcc -v 2>&1 | sed -n 's/.*\(--with-default-libstdcxx-abi\)=\(\w*\).*/\2/p'` == "gcc4" ]]; then
+-      conan install ${CPP_SRC_DIR} --install-folder conan --build=missing -s compiler.version=${GCC_VERSION} -r default-conan-local -u || { echo 'conan install failed'; exit 1; }
++      conan install ${CPP_SRC_DIR} --install-folder conan --build=missing -s compiler.version=${GCC_VERSION} -r default-conan-local || { echo 'conan install failed'; exit 1; }
+     else
+-      conan install ${CPP_SRC_DIR} --install-folder conan --build=missing -s compiler.version=${GCC_VERSION} -s compiler.libcxx=libstdc++11 -r default-conan-local -u || { echo 'conan install failed'; exit 1; }
++      conan install ${CPP_SRC_DIR} --install-folder conan --build=missing -s compiler.version=${GCC_VERSION} -s compiler.libcxx=libstdc++11 -r default-conan-local || { echo 'conan install failed'; exit 1; }
+     fi
+     ;;
+   *)
+diff --git a/scripts/core_build.sh b/scripts/core_build.sh
+index 48d0f63baca571f3a6578d73abf5de1fd8b6c8a5..231283e66e12fd72e13038a040171e78eb39943f 100755
+--- a/scripts/core_build.sh
++++ b/scripts/core_build.sh
+@@ -103,6 +103,9 @@ USE_OPENDAL="OFF"
+ TANTIVY_FEATURES=""
+ INDEX_ENGINE="KNOWHERE"
+ : "${ENABLE_GCP_NATIVE:="OFF"}"
++: "${MILVUS_WITH_FAISS_NPU:="OFF"}"
++: "${KNOWHERE_SOURCE_DIR:=""}"
++: "${FAISS_NPU_SOURCE_DIR:=""}"
+ 
+ while getopts "p:t:s:n:a:y:x:o:f:ulcgbZh" arg; do
+   case $arg in
+@@ -254,6 +257,9 @@ ${CMAKE_EXTRA_ARGS} \
+ -DCMAKE_LIBRARY_ARCHITECTURE=${arch} \
+ -DBUILD_COVERAGE=${BUILD_COVERAGE} \
+ -DMILVUS_GPU_VERSION=${GPU_VERSION} \
++-DMILVUS_WITH_FAISS_NPU=${MILVUS_WITH_FAISS_NPU} \
++-DKNOWHERE_SOURCE_DIR=${KNOWHERE_SOURCE_DIR} \
++-DFAISS_NPU_SOURCE_DIR=${FAISS_NPU_SOURCE_DIR} \
+ -DMILVUS_CUDA_ARCH=${CUDA_ARCH} \
+ -DEMBEDDED_MILVUS=${EMBEDDED_MILVUS} \
+ -DBUILD_DISK_ANN=${BUILD_DISK_ANN} \

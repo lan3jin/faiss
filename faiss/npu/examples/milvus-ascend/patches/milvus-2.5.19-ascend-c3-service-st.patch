@@ -1,0 +1,1412 @@
+diff --git a/tests/go_client/ascend/interface_test/ascend_flat_lifecycle_test.go b/tests/go_client/ascend/interface_test/ascend_flat_lifecycle_test.go
+new file mode 100644
+index 0000000000..30a7ff935a
+--- /dev/null
++++ b/tests/go_client/ascend/interface_test/ascend_flat_lifecycle_test.go
+@@ -0,0 +1,348 @@
++package main
++
++import (
++	"context"
++	"fmt"
++	"math"
++	"os"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/milvus-io/milvus/client/v2/column"
++	"github.com/milvus-io/milvus/client/v2/entity"
++	"github.com/milvus-io/milvus/client/v2/index"
++	"github.com/milvus-io/milvus/client/v2/milvusclient"
++)
++
++const (
++	ascendFlatLifecycleDim         = 128
++	ascendFlatLifecycleNB          = 4096
++	ascendFlatLifecycleFilterMinID = int64(32)
++	ascendFlatLifecycleBatchSmall  = 1
++	ascendFlatLifecycleBatchLarge  = 32
++	ascendFlatLifecycleRounds      = 3
++
++	ascendFlatLifecycleRPCTimeout  = 30 * time.Second
++	ascendFlatLifecycleLoadTimeout = 5 * time.Minute
++	ascendFlatLifecycleCaseTimeout = 20 * time.Minute
++
++	ascendFlatLifecycleFilter = "id >= 32"
++)
++
++func TestAscendFlatLifecycle(t *testing.T) {
++	if os.Getenv("MILVUS_ASCEND_ST") != "1" {
++		t.Skip("set MILVUS_ASCEND_ST=1 and MILVUS_ADDR to run the Ascend lifecycle service test")
++	}
++
++	caseCtx, caseCancel := context.WithTimeout(context.Background(), ascendFlatLifecycleCaseTimeout)
++	defer caseCancel()
++
++	ids := ascendFlatIDs(ascendFlatLifecycleNB)
++	vectors := ascendFlatVectors(ascendFlatLifecycleNB, ascendFlatLifecycleDim)
++	metrics := []ascendFlatMetricCase{
++		{name: "L2", metricType: entity.L2},
++		{name: "IP", metricType: entity.IP},
++	}
++
++	for _, metric := range metrics {
++		metric := metric
++		t.Run(metric.name, func(t *testing.T) {
++			connectCtx, connectCancel := context.WithTimeout(caseCtx, ascendFlatLifecycleRPCTimeout)
++			client, err := milvusclient.New(connectCtx, &milvusclient.ClientConfig{Address: milvusAddr()})
++			connectCancel()
++			if err != nil {
++				t.Fatalf("connect Milvus metric=%s: %v", metric.name, err)
++			}
++			t.Cleanup(func() {
++				closeCtx, closeCancel := context.WithTimeout(context.Background(), ascendFlatLifecycleRPCTimeout)
++				defer closeCancel()
++				if err := client.Close(closeCtx); err != nil {
++					t.Errorf("close Milvus metric=%s: %v", metric.name, err)
++				}
++			})
++
++			metricSlug := strings.ToLower(metric.name)
++			cpuName := fmt.Sprintf("faissnpu_lifecycle_cpu_flat_%s_d%d", metricSlug, ascendFlatLifecycleDim)
++			npuName := fmt.Sprintf("faissnpu_lifecycle_npu_ascend_flat_%s_d%d", metricSlug, ascendFlatLifecycleDim)
++			t.Cleanup(func() {
++				ascendFlatCleanupCollection(client, npuName, t)
++				ascendFlatCleanupCollection(client, cpuName, t)
++			})
++			ascendFlatDropIfExists(caseCtx, t, client, cpuName)
++			ascendFlatDropIfExists(caseCtx, t, client, npuName)
++
++			prepareCtx, prepareCancel := context.WithTimeout(caseCtx, ascendFlatLifecycleLoadTimeout)
++			cpu := ascendFlatPrepareCollection(prepareCtx, t, client, cpuName, ids, vectors, ascendFlatLifecycleDim, index.NewFlatIndex(metric.metricType), metric.name)
++			prepareCancel()
++			prepareCtx, prepareCancel = context.WithTimeout(caseCtx, ascendFlatLifecycleLoadTimeout)
++			npu := ascendFlatPrepareCollection(prepareCtx, t, client, npuName, ids, vectors, ascendFlatLifecycleDim, ascendFlatIndex(metric.metricType), metric.name)
++			prepareCancel()
++
++			for _, batch := range []int{ascendFlatLifecycleBatchSmall, ascendFlatLifecycleBatchLarge} {
++				queries := ascendFlatQueries(vectors, batch)
++				cpuResults := ascendFlatLifecycleInitialSearch(caseCtx, t, client, cpu.name, queries)
++				npuResults := ascendFlatLifecycleInitialSearch(caseCtx, t, client, npu.name, queries)
++				if _, err := ascendFlatCompareResults(metric.name, ascendFlatLifecycleDim, batch, ascendFlatLifecycleNB, cpuResults, npuResults); err != nil {
++					t.Fatalf("initial unfiltered search metric=%s batch=%d: %v", metric.name, batch, err)
++				}
++			}
++
++			ascendFlatLifecycleSearchAndCompare(t, caseCtx, client, metric, cpu.name, npu.name, vectors, ascendFlatLifecycleFilter, ascendFlatLifecycleFilterMinID, nil, "FILTER")
++
++			deletedIDs := map[int64]struct{}{0: {}}
++			for _, collectionName := range []string{cpu.name, npu.name} {
++				deleteCtx, deleteCancel := context.WithTimeout(caseCtx, ascendFlatLifecycleRPCTimeout)
++				deleteResult, err := client.Delete(deleteCtx, milvusclient.NewDeleteOption(collectionName).WithInt64IDs(ascendFlatIDField, []int64{0}))
++				deleteCancel()
++				if err != nil {
++					t.Fatalf("delete id=0 metric=%s collection=%s: %v", metric.name, collectionName, err)
++				}
++				if err := ascendFlatValidateDeleteCount(deleteResult, 1); err != nil {
++					t.Fatalf("delete id=0 metric=%s collection=%s: %v", metric.name, collectionName, err)
++				}
++			}
++
++			ascendFlatLifecycleSearchAndCompare(t, caseCtx, client, metric, cpu.name, npu.name, vectors, "", 0, deletedIDs, "POST_DELETE")
++
++			for round := 1; round <= ascendFlatLifecycleRounds; round++ {
++				for _, collectionName := range []string{cpu.name, npu.name} {
++					if err := ascendFlatLifecycleReleaseLoad(caseCtx, client, collectionName); err != nil {
++						t.Fatalf("stability round=%d release/load metric=%s collection=%s: %v", round, metric.name, collectionName, err)
++					}
++				}
++				phase := "STABILITY"
++				if round == 1 {
++					phase = "FIRST_RELOAD"
++				}
++				ascendFlatLifecycleSearchAndCompare(t, caseCtx, client, metric, cpu.name, npu.name, vectors, "", 0, deletedIDs, fmt.Sprintf("%s_ROUND_%d", phase, round))
++			}
++		})
++	}
++}
++
++func ascendFlatLifecycleInitialSearch(ctx context.Context, t *testing.T, client *milvusclient.Client, collectionName string, queries []entity.Vector) []milvusclient.ResultSet {
++	t.Helper()
++	rpcCtx, cancel := context.WithTimeout(ctx, ascendFlatLifecycleRPCTimeout)
++	defer cancel()
++	results, _ := ascendFlatSearch(rpcCtx, t, client, collectionName, queries)
++	return results
++}
++
++func ascendFlatLifecycleSearchAndCompare(t *testing.T, ctx context.Context, client *milvusclient.Client, metric ascendFlatMetricCase, cpuName, npuName string, vectors [][]float32, filter string, minID int64, excludedIDs map[int64]struct{}, phase string) {
++	t.Helper()
++	for _, batch := range []int{ascendFlatLifecycleBatchSmall, ascendFlatLifecycleBatchLarge} {
++		queries := ascendFlatQueries(vectors, batch)
++		cpuResults := ascendFlatLifecycleSearch(ctx, t, client, cpuName, queries, filter, entity.ClStrong)
++		npuResults := ascendFlatLifecycleSearch(ctx, t, client, npuName, queries, filter, entity.ClStrong)
++		accuracy, err := ascendFlatCompareLifecycleResults(metric.metricType, ascendFlatLifecycleDim, batch, minID, excludedIDs, cpuResults, npuResults)
++		if err != nil {
++			t.Fatalf("%s search metric=%s batch=%d: %v", phase, metric.name, batch, err)
++		}
++		t.Logf("ASCEND_FLAT_LIFECYCLE_%s metric=%s dim=%d batch=%d nb=%d filter=%q top10_overlap=%d/%d top10_recall=%.6f min_query_top10_recall=%.6f strong_consistency=true", phase, metric.name, ascendFlatLifecycleDim, batch, ascendFlatLifecycleNB, filter, accuracy.top10Overlap, accuracy.top10Slots, float64(accuracy.top10Overlap)/float64(accuracy.top10Slots), accuracy.minQueryRecall)
++	}
++}
++
++func ascendFlatLifecycleSearch(ctx context.Context, t *testing.T, client *milvusclient.Client, collectionName string, queries []entity.Vector, filter string, consistency entity.ConsistencyLevel) []milvusclient.ResultSet {
++	t.Helper()
++	rpcCtx, cancel := context.WithTimeout(ctx, ascendFlatLifecycleRPCTimeout)
++	defer cancel()
++	option := milvusclient.NewSearchOption(collectionName, ascendFlatTopK, queries).
++		WithANNSField(ascendFlatVector).
++		WithOutputFields(ascendFlatIDField).
++		WithConsistencyLevel(consistency)
++	if filter != "" {
++		option.WithFilter(filter)
++	}
++	results, err := client.Search(rpcCtx, option)
++	if err != nil {
++		t.Fatalf("lifecycle search collection=%s: %v", collectionName, err)
++	}
++	return results
++}
++
++func ascendFlatLifecycleReleaseLoad(ctx context.Context, client *milvusclient.Client, collectionName string) error {
++	releaseCtx, releaseCancel := context.WithTimeout(ctx, ascendFlatLifecycleRPCTimeout)
++	releaseErr := client.ReleaseCollection(releaseCtx, milvusclient.NewReleaseCollectionOption(collectionName))
++	releaseCancel()
++	if releaseErr != nil {
++		return fmt.Errorf("release: %w", releaseErr)
++	}
++
++	loadCtx, loadCancel := context.WithTimeout(ctx, ascendFlatLifecycleLoadTimeout)
++	defer loadCancel()
++	loadTask, err := client.LoadCollection(loadCtx, milvusclient.NewLoadCollectionOption(collectionName))
++	if err != nil {
++		return fmt.Errorf("load: %w", err)
++	}
++	if err := loadTask.Await(loadCtx); err != nil {
++		return fmt.Errorf("await load: %w", err)
++	}
++	return nil
++}
++
++func ascendFlatValidateLifecycleResultSet(result milvusclient.ResultSet, metric entity.MetricType, expectedCount int, minID int64, excludedIDs map[int64]struct{}) ([]int64, error) {
++	ids, err := ascendFlatResultIDs(result, expectedCount)
++	if err != nil {
++		return nil, err
++	}
++	if len(result.Scores) != expectedCount {
++		return nil, fmt.Errorf("score count=%d want=%d", len(result.Scores), expectedCount)
++	}
++	for rank, id := range ids {
++		if id < minID {
++			return nil, fmt.Errorf("result ID=%d at rank=%d is below filter minimum=%d", id, rank, minID)
++		}
++		if id >= int64(ascendFlatLifecycleNB) {
++			return nil, fmt.Errorf("result ID=%d at rank=%d is outside collection ID range [0,%d)", id, rank, ascendFlatLifecycleNB)
++		}
++		if _, excluded := excludedIDs[id]; excluded {
++			return nil, fmt.Errorf("result ID=%d at rank=%d is excluded", id, rank)
++		}
++		score := result.Scores[rank]
++		if math.IsNaN(float64(score)) || math.IsInf(float64(score), 0) {
++			return nil, fmt.Errorf("score=%v at rank=%d is not finite", score, rank)
++		}
++		if rank == 0 {
++			continue
++		}
++		previous := result.Scores[rank-1]
++		switch metric {
++		case entity.L2:
++			if score < previous {
++				return nil, fmt.Errorf("L2 scores not sorted at ranks=%d,%d: %v then %v", rank-1, rank, previous, score)
++			}
++		case entity.IP:
++			if score > previous {
++				return nil, fmt.Errorf("IP scores not sorted at ranks=%d,%d: %v then %v", rank-1, rank, previous, score)
++			}
++		default:
++			return nil, fmt.Errorf("unsupported lifecycle metric=%s", metric)
++		}
++	}
++	return ids, nil
++}
++
++func ascendFlatCompareLifecycleResults(metric entity.MetricType, dimValue, batch int, minID int64, excludedIDs map[int64]struct{}, cpuResults, npuResults []milvusclient.ResultSet) (ascendFlatAccuracy, error) {
++	accuracy := ascendFlatAccuracy{minQueryRecall: 1.0}
++	contextText := func(query string) string {
++		return fmt.Sprintf("metric=%s dim=%d batch=%d query=%s", metric, dimValue, batch, query)
++	}
++	if batch <= 0 {
++		return accuracy, fmt.Errorf("%s batch must be positive", contextText("all"))
++	}
++	if len(cpuResults) != batch {
++		return accuracy, fmt.Errorf("%s CPU result query count=%d want=%d", contextText("all"), len(cpuResults), batch)
++	}
++	if len(npuResults) != batch {
++		return accuracy, fmt.Errorf("%s NPU result query count=%d want=%d", contextText("all"), len(npuResults), batch)
++	}
++
++	for query := 0; query < batch; query++ {
++		cpuIDs, err := ascendFlatValidateLifecycleResultSet(cpuResults[query], metric, ascendFlatTopK, minID, excludedIDs)
++		if err != nil {
++			return accuracy, fmt.Errorf("%s CPU %v", contextText(fmt.Sprintf("%d", query)), err)
++		}
++		npuIDs, err := ascendFlatValidateLifecycleResultSet(npuResults[query], metric, ascendFlatTopK, minID, excludedIDs)
++		if err != nil {
++			return accuracy, fmt.Errorf("%s NPU %v", contextText(fmt.Sprintf("%d", query)), err)
++		}
++		overlap := ascendFlatIDOverlap(ascendFlatSortedIDs(cpuIDs), ascendFlatSortedIDs(npuIDs))
++		accuracy.top10Overlap += overlap
++		accuracy.top10Slots += ascendFlatTopK
++		recall := float64(overlap) / float64(ascendFlatTopK)
++		if recall < accuracy.minQueryRecall {
++			accuracy.minQueryRecall = recall
++		}
++	}
++
++	batchRecall := float64(accuracy.top10Overlap) / float64(accuracy.top10Slots)
++	if batchRecall < ascendFlatMinBatchTop10Recall {
++		return accuracy, fmt.Errorf("%s aggregate top10 recall=%.6f below required=%.6f overlap=%d/%d min_query_recall=%.6f", contextText("all"), batchRecall, ascendFlatMinBatchTop10Recall, accuracy.top10Overlap, accuracy.top10Slots, accuracy.minQueryRecall)
++	}
++	return accuracy, nil
++}
++
++func ascendFlatValidateDeleteCount(result milvusclient.DeleteResult, expected int64) error {
++	if expected < 0 {
++		return fmt.Errorf("expected delete count must not be negative: %d", expected)
++	}
++	if result.DeleteCount != expected {
++		return fmt.Errorf("delete count=%d want=%d", result.DeleteCount, expected)
++	}
++	return nil
++}
++
++func TestAscendFlatLifecycleResultValidation(t *testing.T) {
++	result := func(ids []int64, scores []float32) milvusclient.ResultSet {
++		return milvusclient.ResultSet{IDs: column.NewColumnInt64(ascendFlatIDField, ids), ResultCount: len(ids), Scores: scores}
++	}
++	ids := []int64{32, 33, 34, 35, 36, 37, 38, 39, 40, 41}
++	l2Scores := []float32{0, 1, 2, 3, 4, 5, 6, 7, 8, 9}
++	ipScores := []float32{10, 9, 8, 7, 6, 5, 4, 3, 2, 1}
++
++	if _, err := ascendFlatValidateLifecycleResultSet(result(ids, l2Scores), entity.L2, ascendFlatTopK, ascendFlatLifecycleFilterMinID, nil); err != nil {
++		t.Fatalf("valid L2 filtered result rejected: %v", err)
++	}
++	if _, err := ascendFlatValidateLifecycleResultSet(result(ids, ipScores), entity.IP, ascendFlatTopK, ascendFlatLifecycleFilterMinID, nil); err != nil {
++		t.Fatalf("valid IP filtered result rejected: %v", err)
++	}
++	validRangeIDs := []int64{0, 1, 2, 3, 4, 5, 6, 7, 8, ascendFlatLifecycleNB - 1}
++	if _, err := ascendFlatValidateLifecycleResultSet(result(validRangeIDs, l2Scores), entity.L2, ascendFlatTopK, 0, nil); err != nil {
++		t.Fatalf("valid collection ID range rejected: %v", err)
++	}
++
++	for _, testCase := range []struct {
++		name   string
++		result milvusclient.ResultSet
++		metric entity.MetricType
++		minID  int64
++		want   string
++	}{
++		{name: "filter", result: result(append([]int64{31}, ids[1:]...), l2Scores), metric: entity.L2, minID: ascendFlatLifecycleFilterMinID, want: "below filter"},
++		{name: "duplicate", result: result([]int64{32, 33, 33, 35, 36, 37, 38, 39, 40, 41}, l2Scores), metric: entity.L2, minID: ascendFlatLifecycleFilterMinID, want: "duplicate"},
++		{name: "upper_bound", result: result([]int64{32, 33, 34, 35, 36, 37, 38, 39, 40, ascendFlatLifecycleNB}, l2Scores), metric: entity.L2, minID: ascendFlatLifecycleFilterMinID, want: "outside collection ID range"},
++		{name: "non_finite", result: result(ids, []float32{0, 1, 2, 3, float32(math.NaN()), 5, 6, 7, 8, 9}), metric: entity.L2, minID: ascendFlatLifecycleFilterMinID, want: "not finite"},
++		{name: "L2_order", result: result(ids, []float32{0, 1, 4, 3, 5, 6, 7, 8, 9, 10}), metric: entity.L2, minID: ascendFlatLifecycleFilterMinID, want: "L2 scores not sorted"},
++		{name: "IP_order", result: result(ids, []float32{10, 9, 8, 9, 6, 5, 4, 3, 2, 1}), metric: entity.IP, minID: ascendFlatLifecycleFilterMinID, want: "IP scores not sorted"},
++	} {
++		t.Run(testCase.name, func(t *testing.T) {
++			if _, err := ascendFlatValidateLifecycleResultSet(testCase.result, testCase.metric, ascendFlatTopK, testCase.minID, nil); err == nil || !strings.Contains(err.Error(), testCase.want) {
++				t.Fatalf("error=%v want text=%q", err, testCase.want)
++			}
++		})
++	}
++}
++
++func TestAscendFlatLifecycleCompareAndDeleteAssertions(t *testing.T) {
++	result := func(ids []int64, scores []float32) milvusclient.ResultSet {
++		return milvusclient.ResultSet{IDs: column.NewColumnInt64(ascendFlatIDField, ids), ResultCount: len(ids), Scores: scores}
++	}
++	ids := []int64{32, 33, 34, 35, 36, 37, 38, 39, 40, 41}
++	scores := []float32{0, 1, 2, 3, 4, 5, 6, 7, 8, 9}
++	cpu := []milvusclient.ResultSet{result(ids, scores)}
++	npu := []milvusclient.ResultSet{result([]int64{32, 33, 34, 35, 36, 37, 38, 39, 40, 42}, scores)}
++	accuracy, err := ascendFlatCompareLifecycleResults(entity.L2, ascendFlatLifecycleDim, 1, ascendFlatLifecycleFilterMinID, nil, cpu, npu)
++	if err != nil {
++		t.Fatalf("valid lifecycle comparison rejected: %v", err)
++	}
++	if accuracy.top10Overlap != 9 || accuracy.top10Slots != 10 || accuracy.minQueryRecall != 0.9 {
++		t.Fatalf("accuracy=%+v", accuracy)
++	}
++
++	lowRecall := result([]int64{32, 42, 43, 44, 45, 46, 47, 48, 49, 50}, scores)
++	if _, err := ascendFlatCompareLifecycleResults(entity.L2, ascendFlatLifecycleDim, 1, ascendFlatLifecycleFilterMinID, nil, cpu, []milvusclient.ResultSet{lowRecall}); err == nil || !strings.Contains(err.Error(), "aggregate top10 recall") {
++		t.Fatalf("low recall comparison error=%v", err)
++	}
++
++	deleted := map[int64]struct{}{0: {}}
++	if _, err := ascendFlatValidateLifecycleResultSet(result([]int64{0, 1, 2, 3, 4, 5, 6, 7, 8, 9}, scores), entity.L2, ascendFlatTopK, 0, deleted); err == nil || !strings.Contains(err.Error(), "excluded") {
++		t.Fatalf("deleted ID assertion error=%v", err)
++	}
++	if err := ascendFlatValidateDeleteCount(milvusclient.DeleteResult{DeleteCount: 1}, 1); err != nil {
++		t.Fatalf("valid delete count rejected: %v", err)
++	}
++	if err := ascendFlatValidateDeleteCount(milvusclient.DeleteResult{DeleteCount: 0}, 1); err == nil || !strings.Contains(err.Error(), "delete count") {
++		t.Fatalf("invalid delete count error=%v", err)
++	}
++}
+diff --git a/tests/go_client/ascend/interface_test/ascend_flat_st_test.go b/tests/go_client/ascend/interface_test/ascend_flat_st_test.go
+new file mode 100644
+index 0000000000..e403a846fa
+--- /dev/null
++++ b/tests/go_client/ascend/interface_test/ascend_flat_st_test.go
+@@ -0,0 +1,1052 @@
++package main
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"math"
++	"math/rand"
++	"os"
++	"reflect"
++	"sort"
++	"strconv"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/milvus-io/milvus-proto/go-api/v2/commonpb"
++	"github.com/milvus-io/milvus/client/v2/column"
++	"github.com/milvus-io/milvus/client/v2/entity"
++	"github.com/milvus-io/milvus/client/v2/index"
++	"github.com/milvus-io/milvus/client/v2/milvusclient"
++)
++
++const (
++	defaultMilvusAddr = "127.0.0.1:19530"
++
++	ascendFlatIDField = "id"
++	ascendFlatVector  = "embedding"
++	ascendFlatTopK    = 10
++
++	ascendFlatDefaultDims         = "64,128,256,512,768,1024"
++	ascendFlatDefaultBatches      = "1-128"
++	ascendFlatMinDim              = 64
++	ascendFlatMaxDim              = 1024
++	ascendFlatMinBatch            = 1
++	ascendFlatMaxBatch            = 128
++	ascendFlatDefaultNB           = 5000
++	ascendFlatMinBatchTop10Recall = 0.90
++
++	// ReleaseCollection waits for QueryCoord to release loaded resources, while
++	// DropCollection schedules index/data/meta cleanup asynchronously. Bound the
++	// cleanup and require a one-second stable absence window because the client
++	// has no device-quiescence status API.
++	ascendFlatCleanupTimeout      = 2 * time.Minute
++	ascendFlatCleanupPollInterval = 200 * time.Millisecond
++	ascendFlatCleanupStableChecks = 6
++
++	// Bound index creation and the follow-up DescribeIndex RPC. The caller's
++	// context remains the parent cancellation/deadline for both operations.
++	ascendFlatIndexAwaitTimeout = 30 * time.Minute
++	ascendFlatIndexRPCTimeout   = 30 * time.Second
++)
++
++var ascendFlatAllowedDims = []int{64, 128, 256, 512, 768, 1024}
++
++type ascendFlatMetricCase struct {
++	name       string
++	metricType entity.MetricType
++}
++
++type ascendFlatPreparedCollection struct {
++	name     string
++	insertMS float64
++	indexMS  float64
++}
++
++type ascendFlatAccuracy struct {
++	top10Overlap   int
++	top10Slots     int
++	minQueryRecall float64
++}
++
++func milvusAddr() string {
++	if addr := os.Getenv("MILVUS_ADDR"); addr != "" {
++		return addr
++	}
++	return defaultMilvusAddr
++}
++
++func TestAscendFlatSelfRecall(t *testing.T) {
++	if os.Getenv("MILVUS_ASCEND_ST") != "1" {
++		t.Skip("set MILVUS_ASCEND_ST=1 and MILVUS_ADDR to run the Ascend service test")
++	}
++
++	nb := ascendFlatEnvPositiveInt(t, "MILVUS_ASCEND_ST_NB", ascendFlatDefaultNB)
++	dims := ascendFlatEnvDims(t, "MILVUS_ASCEND_ST_DIMS", ascendFlatDefaultDims)
++	batches := ascendFlatEnvBatches(t, "MILVUS_ASCEND_ST_BATCHES", ascendFlatDefaultBatches)
++	if err := ascendFlatValidateBatchLimit(batches, nb); err != nil {
++		t.Fatalf("invalid ST batch configuration: %v", err)
++	}
++
++	metrics := []ascendFlatMetricCase{
++		{name: "L2", metricType: entity.L2},
++		{name: "IP", metricType: entity.IP},
++	}
++	for _, dimValue := range dims {
++		dimValue := dimValue
++		vectors := ascendFlatVectors(nb, dimValue)
++		ids := ascendFlatIDs(nb)
++		for _, metric := range metrics {
++			metric := metric
++			t.Run(fmt.Sprintf("dim_%d/%s", dimValue, metric.name), func(t *testing.T) {
++				ctx, cancel := context.WithTimeout(context.Background(), time.Hour)
++				defer cancel()
++
++				client, err := milvusclient.New(ctx, &milvusclient.ClientConfig{Address: milvusAddr()})
++				if err != nil {
++					t.Fatalf("connect Milvus metric=%s dim=%d: %v", metric.name, dimValue, err)
++				}
++				t.Cleanup(func() {
++					if err := client.Close(context.Background()); err != nil {
++						t.Errorf("close Milvus metric=%s dim=%d: %v", metric.name, dimValue, err)
++					}
++				})
++
++				cpuName := fmt.Sprintf("faissnpu_go_cpu_flat_%s_d%d_st", strings.ToLower(metric.name), dimValue)
++				npuName := fmt.Sprintf("faissnpu_go_npu_ascend_flat_%s_d%d_st", strings.ToLower(metric.name), dimValue)
++				t.Cleanup(func() {
++					ascendFlatCleanupCollection(client, cpuName, t)
++					ascendFlatCleanupCollection(client, npuName, t)
++				})
++				ascendFlatDropIfExists(ctx, t, client, cpuName)
++				ascendFlatDropIfExists(ctx, t, client, npuName)
++
++				cpu := ascendFlatPrepareCollection(ctx, t, client, cpuName, ids, vectors, dimValue, index.NewFlatIndex(metric.metricType), metric.name)
++				npu := ascendFlatPrepareCollection(ctx, t, client, npuName, ids, vectors, dimValue, ascendFlatIndex(metric.metricType), metric.name)
++
++				var cpuTotalMS, npuTotalMS float64
++				for _, batch := range batches {
++					queries := ascendFlatQueries(vectors, batch)
++					cpuResults, cpuSearchMS := ascendFlatSearch(ctx, t, client, cpu.name, queries)
++					npuResults, npuSearchMS := ascendFlatSearch(ctx, t, client, npu.name, queries)
++					accuracy, err := ascendFlatCompareResults(metric.name, dimValue, batch, nb, cpuResults, npuResults)
++					if err != nil {
++						t.Fatalf("%v", err)
++					}
++					cpuTotalMS += cpuSearchMS
++					npuTotalMS += npuSearchMS
++					t.Logf("ASCEND_FLAT_ST metric=%s dim=%d batch=%d nb=%d topk=%d cpu_search_ms=%.3f npu_search_ms=%.3f cpu_self_top1=%d/%d cpu_self_top10=%d/%d npu_self_top1=%d/%d npu_self_top10=%d/%d top1_id_matches=%d/%d top10_id_overlap=%d/%d top10_recall=%.6f min_query_top10_recall=%.6f required_min_batch_top10_recall=%.6f", metric.name, dimValue, batch, nb, ascendFlatTopK, cpuSearchMS, npuSearchMS, batch, batch, batch, batch, batch, batch, batch, batch, batch, batch, accuracy.top10Overlap, accuracy.top10Slots, float64(accuracy.top10Overlap)/float64(accuracy.top10Slots), accuracy.minQueryRecall, ascendFlatMinBatchTop10Recall)
++				}
++				t.Logf("ASCEND_FLAT_ST_SUMMARY metric=%s dim=%d batches=%v nb=%d cpu_insert_ms=%.3f npu_insert_ms=%.3f cpu_index_ms=%.3f npu_index_ms=%.3f cpu_search_total_ms=%.3f npu_search_total_ms=%.3f", metric.name, dimValue, batches, nb, cpu.insertMS, npu.insertMS, cpu.indexMS, npu.indexMS, cpuTotalMS, npuTotalMS)
++			})
++		}
++	}
++}
++
++func ascendFlatEnvDims(t *testing.T, name, fallback string) []int {
++	t.Helper()
++	spec := os.Getenv(name)
++	if spec == "" {
++		spec = fallback
++	}
++	values, err := ascendFlatParseDims(spec)
++	if err != nil {
++		t.Fatalf("%s=%q: %v", name, spec, err)
++	}
++	return values
++}
++
++func ascendFlatEnvBatches(t *testing.T, name, fallback string) []int {
++	t.Helper()
++	spec := os.Getenv(name)
++	if spec == "" {
++		spec = fallback
++	}
++	values, err := ascendFlatParseBatches(spec)
++	if err != nil {
++		t.Fatalf("%s=%q: %v", name, spec, err)
++	}
++	return values
++}
++
++func ascendFlatEnvPositiveInt(t *testing.T, name string, fallback int) int {
++	t.Helper()
++	value := os.Getenv(name)
++	if value == "" {
++		return fallback
++	}
++	parsed, err := strconv.Atoi(strings.TrimSpace(value))
++	if err != nil || parsed <= 0 {
++		t.Fatalf("%s must be a positive integer, got %q", name, value)
++	}
++	return parsed
++}
++
++func ascendFlatParseDims(spec string) ([]int, error) {
++	values, err := ascendFlatParseIntSpec(spec, ascendFlatMinDim, ascendFlatMaxDim)
++	if err != nil {
++		return nil, err
++	}
++	allowed := make(map[int]struct{}, len(ascendFlatAllowedDims))
++	for _, dim := range ascendFlatAllowedDims {
++		allowed[dim] = struct{}{}
++	}
++	for _, dim := range values {
++		if _, ok := allowed[dim]; !ok {
++			return nil, fmt.Errorf("dim %d is not supported; choose from %v", dim, ascendFlatAllowedDims)
++		}
++	}
++	return values, nil
++}
++
++func ascendFlatParseBatches(spec string) ([]int, error) {
++	return ascendFlatParseIntSpec(spec, ascendFlatMinBatch, ascendFlatMaxBatch)
++}
++
++func ascendFlatParseIntSpec(spec string, minValue, maxValue int) ([]int, error) {
++	if strings.TrimSpace(spec) == "" {
++		return nil, fmt.Errorf("value must not be empty")
++	}
++
++	parts := strings.Split(spec, ",")
++	values := make([]int, 0, len(parts))
++	seen := make(map[int]struct{})
++	for _, rawPart := range parts {
++		part := strings.TrimSpace(rawPart)
++		if part == "" {
++			return nil, fmt.Errorf("empty token in %q", spec)
++		}
++
++		if strings.Contains(part, "-") {
++			if strings.Count(part, "-") != 1 {
++				return nil, fmt.Errorf("invalid interval token %q", part)
++			}
++			bounds := strings.SplitN(part, "-", 2)
++			if strings.TrimSpace(bounds[0]) == "" || strings.TrimSpace(bounds[1]) == "" {
++				return nil, fmt.Errorf("invalid interval token %q", part)
++			}
++			start, err := strconv.Atoi(strings.TrimSpace(bounds[0]))
++			if err != nil {
++				return nil, fmt.Errorf("token %q is not an integer interval: %w", part, err)
++			}
++			end, err := strconv.Atoi(strings.TrimSpace(bounds[1]))
++			if err != nil {
++				return nil, fmt.Errorf("token %q is not an integer interval: %w", part, err)
++			}
++			if start > end {
++				return nil, fmt.Errorf("interval %q is descending", part)
++			}
++			if start < minValue || end > maxValue {
++				return nil, fmt.Errorf("interval %q is outside [%d,%d]", part, minValue, maxValue)
++			}
++			for value := start; value <= end; value++ {
++				if _, ok := seen[value]; ok {
++					return nil, fmt.Errorf("value %d is duplicated", value)
++				}
++				seen[value] = struct{}{}
++				values = append(values, value)
++			}
++			continue
++		}
++
++		value, err := strconv.Atoi(part)
++		if err != nil {
++			return nil, fmt.Errorf("token %q is not an integer: %w", part, err)
++		}
++		if value < minValue || value > maxValue {
++			return nil, fmt.Errorf("value %d is outside [%d,%d]", value, minValue, maxValue)
++		}
++		if _, ok := seen[value]; ok {
++			return nil, fmt.Errorf("value %d is duplicated", value)
++		}
++		seen[value] = struct{}{}
++		values = append(values, value)
++	}
++	return values, nil
++}
++
++func ascendFlatValidateBatchLimit(batches []int, nb int) error {
++	if nb <= 0 {
++		return fmt.Errorf("nb must be positive, got %d", nb)
++	}
++	for _, batch := range batches {
++		if batch < ascendFlatMinBatch || batch > ascendFlatMaxBatch {
++			return fmt.Errorf("batch %d is outside [%d,%d]", batch, ascendFlatMinBatch, ascendFlatMaxBatch)
++		}
++		if batch > nb {
++			return fmt.Errorf("batch %d must be <= nb %d", batch, nb)
++		}
++	}
++	return nil
++}
++
++func ascendFlatIndex(metricType entity.MetricType) index.Index {
++	return index.NewGenericIndex(ascendFlatVector, map[string]string{
++		index.IndexTypeKey:  "ASCEND_FLAT",
++		index.MetricTypeKey: string(metricType),
++	})
++}
++
++func ascendFlatPrepareCollection(ctx context.Context, t *testing.T, client *milvusclient.Client, collectionName string, ids []int64, vectors [][]float32, dimValue int, idx index.Index, metricName string) ascendFlatPreparedCollection {
++	t.Helper()
++	schema := &entity.Schema{
++		CollectionName: collectionName,
++		Description:    fmt.Sprintf("FaissNPU CPU/NPU FLAT %s dim=%d service test", metricName, dimValue),
++		AutoID:         false,
++		Fields: []*entity.Field{
++			{
++				Name:       ascendFlatIDField,
++				DataType:   entity.FieldTypeInt64,
++				PrimaryKey: true,
++				AutoID:     false,
++			},
++			{
++				Name:     ascendFlatVector,
++				DataType: entity.FieldTypeFloatVector,
++				TypeParams: map[string]string{
++					entity.TypeParamDim: strconv.Itoa(dimValue),
++				},
++			},
++		},
++	}
++	if err := client.CreateCollection(ctx, milvusclient.NewCreateCollectionOption(collectionName, schema).WithShardNum(1)); err != nil {
++		t.Fatalf("create collection metric=%s dim=%d name=%s: %v", metricName, dimValue, collectionName, err)
++	}
++
++	insertBegin := time.Now()
++	insertOpt := milvusclient.NewColumnBasedInsertOption(
++		collectionName,
++		column.NewColumnInt64(ascendFlatIDField, ids),
++		column.NewColumnFloatVector(ascendFlatVector, dimValue, vectors),
++	)
++	if _, err := client.Insert(ctx, insertOpt); err != nil {
++		t.Fatalf("insert metric=%s dim=%d collection=%s: %v", metricName, dimValue, collectionName, err)
++	}
++	flushTask, err := client.Flush(ctx, milvusclient.NewFlushOption(collectionName))
++	if err != nil {
++		t.Fatalf("flush metric=%s dim=%d collection=%s: %v", metricName, dimValue, collectionName, err)
++	}
++	if err := flushTask.Await(ctx); err != nil {
++		t.Fatalf("await flush metric=%s dim=%d collection=%s: %v", metricName, dimValue, collectionName, err)
++	}
++	insertMS := float64(time.Since(insertBegin)) / float64(time.Millisecond)
++
++	indexBegin := time.Now()
++	indexName := ascendFlatIndexName(collectionName)
++	indexCtx, indexCancel := context.WithTimeout(ctx, ascendFlatIndexAwaitTimeout)
++	indexTask, err := client.CreateIndex(indexCtx, milvusclient.NewCreateIndexOption(collectionName, ascendFlatVector, idx).WithIndexName(indexName))
++	if err != nil {
++		indexCancel()
++		t.Fatalf("create index metric=%s dim=%d collection=%s: %v", metricName, dimValue, collectionName, err)
++	}
++	if err := indexTask.Await(indexCtx); err != nil {
++		indexCancel()
++		t.Fatalf("await index metric=%s dim=%d collection=%s: %v", metricName, dimValue, collectionName, err)
++	}
++	indexCancel()
++	if err := ascendFlatCheckIndexReady(ctx, indexName, int64(len(ids)), func(rpcCtx context.Context) (milvusclient.IndexDescription, error) {
++		return client.DescribeIndex(rpcCtx, milvusclient.NewDescribeIndexOption(collectionName, indexName))
++	}); err != nil {
++		t.Fatalf("check index metric=%s dim=%d collection=%s name=%s: %v", metricName, dimValue, collectionName, indexName, err)
++	}
++	indexMS := float64(time.Since(indexBegin)) / float64(time.Millisecond)
++
++	loadTask, err := client.LoadCollection(ctx, milvusclient.NewLoadCollectionOption(collectionName))
++	if err != nil {
++		t.Fatalf("load metric=%s dim=%d collection=%s: %v", metricName, dimValue, collectionName, err)
++	}
++	if err := loadTask.Await(ctx); err != nil {
++		t.Fatalf("await load metric=%s dim=%d collection=%s: %v", metricName, dimValue, collectionName, err)
++	}
++
++	return ascendFlatPreparedCollection{name: collectionName, insertMS: insertMS, indexMS: indexMS}
++}
++
++func ascendFlatIndexName(collectionName string) string {
++	return collectionName + "_embedding_index"
++}
++
++func ascendFlatCheckIndexReady(ctx context.Context, indexName string, expectedRows int64, describe func(context.Context) (milvusclient.IndexDescription, error)) error {
++	if strings.TrimSpace(indexName) == "" {
++		return fmt.Errorf("index name must not be empty")
++	}
++	if expectedRows < 0 {
++		return fmt.Errorf("expected indexed rows must not be negative: %d", expectedRows)
++	}
++	if describe == nil {
++		return fmt.Errorf("describe index function must not be nil")
++	}
++	if err := ctx.Err(); err != nil {
++		return err
++	}
++
++	rpcCtx, cancel := context.WithTimeout(ctx, ascendFlatIndexRPCTimeout)
++	defer cancel()
++	description, err := describe(rpcCtx)
++	if err != nil {
++		return fmt.Errorf("describe index %q: %w", indexName, err)
++	}
++	return ascendFlatValidateIndexDescription(description, indexName, expectedRows)
++}
++
++func ascendFlatValidateIndexDescription(description milvusclient.IndexDescription, indexName string, expectedRows int64) error {
++	if description.Index == nil {
++		return fmt.Errorf("index %q was not described", indexName)
++	}
++	if description.Index.Name() != indexName {
++		return fmt.Errorf("described index name=%q want=%q", description.Index.Name(), indexName)
++	}
++	if description.State == index.IndexState(commonpb.IndexState_Failed) {
++		return fmt.Errorf("index %q state is Failed", indexName)
++	}
++	if description.State != index.IndexState(commonpb.IndexState_Finished) {
++		return fmt.Errorf("index %q state=%d want Finished", indexName, description.State)
++	}
++	if description.IndexedRows != expectedRows {
++		return fmt.Errorf("index %q indexed rows=%d want=%d", indexName, description.IndexedRows, expectedRows)
++	}
++	if description.TotalRows != expectedRows {
++		return fmt.Errorf("index %q total rows=%d want=%d", indexName, description.TotalRows, expectedRows)
++	}
++	if description.PendingIndexRows != 0 {
++		return fmt.Errorf("index %q pending index rows=%d want=0", indexName, description.PendingIndexRows)
++	}
++	return nil
++}
++
++func ascendFlatSearch(ctx context.Context, t *testing.T, client *milvusclient.Client, collectionName string, queries []entity.Vector) ([]milvusclient.ResultSet, float64) {
++	t.Helper()
++	begin := time.Now()
++	results, err := client.Search(ctx, milvusclient.NewSearchOption(collectionName, ascendFlatTopK, queries).
++		WithANNSField(ascendFlatVector).
++		WithOutputFields(ascendFlatIDField))
++	if err != nil {
++		t.Fatalf("search collection=%s: %v", collectionName, err)
++	}
++	return results, float64(time.Since(begin)) / float64(time.Millisecond)
++}
++
++func ascendFlatCompareResults(metricName string, dimValue, batch, nb int, cpuResults, npuResults []milvusclient.ResultSet) (ascendFlatAccuracy, error) {
++	accuracy := ascendFlatAccuracy{minQueryRecall: 1.0}
++	contextText := func(query string) string {
++		return fmt.Sprintf("metric=%s dim=%d batch=%d query=%s", metricName, dimValue, batch, query)
++	}
++	if batch <= 0 {
++		return accuracy, fmt.Errorf("%s batch must be positive", contextText("all"))
++	}
++	if nb <= 0 {
++		return accuracy, fmt.Errorf("%s nb must be positive", contextText("all"))
++	}
++	switch metricName {
++	case "L2", "IP":
++	default:
++		return accuracy, fmt.Errorf("%s unsupported metric=%s", contextText("all"), metricName)
++	}
++	if len(cpuResults) != batch {
++		return accuracy, fmt.Errorf("%s CPU result query count=%d want=%d", contextText("all"), len(cpuResults), batch)
++	}
++	if len(npuResults) != batch {
++		return accuracy, fmt.Errorf("%s NPU result query count=%d want=%d", contextText("all"), len(npuResults), batch)
++	}
++	expectedCount := ascendFlatExpectedResultCount(nb)
++	for query := 0; query < batch; query++ {
++		cpuIDs, err := ascendFlatResultIDs(cpuResults[query], expectedCount)
++		if err != nil {
++			return accuracy, fmt.Errorf("%s CPU %v", contextText(strconv.Itoa(query)), err)
++		}
++		if err := ascendFlatValidateResultValues(cpuIDs, cpuResults[query].Scores, expectedCount, nb, metricName); err != nil {
++			return accuracy, fmt.Errorf("%s CPU %v", contextText(strconv.Itoa(query)), err)
++		}
++		npuIDs, err := ascendFlatResultIDs(npuResults[query], expectedCount)
++		if err != nil {
++			return accuracy, fmt.Errorf("%s NPU %v", contextText(strconv.Itoa(query)), err)
++		}
++		if err := ascendFlatValidateResultValues(npuIDs, npuResults[query].Scores, expectedCount, nb, metricName); err != nil {
++			return accuracy, fmt.Errorf("%s NPU %v", contextText(strconv.Itoa(query)), err)
++		}
++		selfID := int64(query)
++		if cpuIDs[0] != selfID {
++			return accuracy, fmt.Errorf("%s CPU top1=%d want self=%d ids=%v", contextText(strconv.Itoa(query)), cpuIDs[0], selfID, cpuIDs)
++		}
++		if npuIDs[0] != selfID {
++			return accuracy, fmt.Errorf("%s NPU top1=%d want self=%d ids=%v", contextText(strconv.Itoa(query)), npuIDs[0], selfID, npuIDs)
++		}
++		if !ascendFlatContainsID(cpuIDs, selfID) {
++			return accuracy, fmt.Errorf("%s CPU top10 misses self=%d ids=%v", contextText(strconv.Itoa(query)), selfID, cpuIDs)
++		}
++		if !ascendFlatContainsID(npuIDs, selfID) {
++			return accuracy, fmt.Errorf("%s NPU top10 misses self=%d ids=%v", contextText(strconv.Itoa(query)), selfID, npuIDs)
++		}
++		if cpuIDs[0] != npuIDs[0] {
++			return accuracy, fmt.Errorf("%s top1 mismatch CPU=%d NPU=%d", contextText(strconv.Itoa(query)), cpuIDs[0], npuIDs[0])
++		}
++		cpuSet := ascendFlatSortedIDs(cpuIDs)
++		npuSet := ascendFlatSortedIDs(npuIDs)
++		overlap := ascendFlatIDOverlap(cpuSet, npuSet)
++		recall := float64(overlap) / float64(expectedCount)
++		accuracy.top10Overlap += overlap
++		accuracy.top10Slots += expectedCount
++		if recall < accuracy.minQueryRecall {
++			accuracy.minQueryRecall = recall
++		}
++	}
++	batchRecall := float64(accuracy.top10Overlap) / float64(accuracy.top10Slots)
++	if batchRecall < ascendFlatMinBatchTop10Recall {
++		return accuracy, fmt.Errorf("%s aggregate top10 recall=%.6f below required=%.6f overlap=%d/%d min_query_recall=%.6f", contextText("all"), batchRecall, ascendFlatMinBatchTop10Recall, accuracy.top10Overlap, accuracy.top10Slots, accuracy.minQueryRecall)
++	}
++	return accuracy, nil
++}
++
++func ascendFlatIDOverlap(left, right []int64) int {
++	rightIDs := make(map[int64]struct{}, len(right))
++	for _, id := range right {
++		rightIDs[id] = struct{}{}
++	}
++	overlap := 0
++	for _, id := range left {
++		if _, ok := rightIDs[id]; ok {
++			overlap++
++		}
++	}
++	return overlap
++}
++
++func ascendFlatExpectedResultCount(nb int) int {
++	if nb < ascendFlatTopK {
++		return nb
++	}
++	return ascendFlatTopK
++}
++
++func ascendFlatResultIDs(result milvusclient.ResultSet, expectedCount int) ([]int64, error) {
++	if result.Err != nil {
++		return nil, fmt.Errorf("search result error: %v", result.Err)
++	}
++	if result.ResultCount != expectedCount {
++		return nil, fmt.Errorf("result count field=%d want=%d", result.ResultCount, expectedCount)
++	}
++	if result.IDs == nil {
++		return nil, fmt.Errorf("missing IDs, got result count=%d want=%d", result.ResultCount, expectedCount)
++	}
++	if result.IDs.Len() != expectedCount {
++		return nil, fmt.Errorf("result count=%d want=%d", result.IDs.Len(), expectedCount)
++	}
++	ids := make([]int64, result.IDs.Len())
++	seen := make(map[int64]int, len(ids))
++	for i := range ids {
++		id, err := result.IDs.GetAsInt64(i)
++		if err != nil {
++			return nil, fmt.Errorf("read result id at rank=%d: %v", i, err)
++		}
++		if previousRank, ok := seen[id]; ok {
++			return nil, fmt.Errorf("duplicate result ID=%d at ranks=%d,%d", id, previousRank, i)
++		}
++		seen[id] = i
++		ids[i] = id
++	}
++	return ids, nil
++}
++
++func ascendFlatValidateResultValues(ids []int64, scores []float32, expectedCount, nb int, metricName string) error {
++	if len(scores) != expectedCount {
++		return fmt.Errorf("score count=%d want=%d", len(scores), expectedCount)
++	}
++	for rank, score := range scores {
++		if math.IsNaN(float64(score)) || math.IsInf(float64(score), 0) {
++			return fmt.Errorf("score=%v at rank=%d is not finite", score, rank)
++		}
++		if rank == 0 {
++			continue
++		}
++		previous := scores[rank-1]
++		switch metricName {
++		case "L2":
++			if score < previous {
++				return fmt.Errorf("L2 scores not sorted at ranks=%d,%d: %v then %v", rank-1, rank, previous, score)
++			}
++		case "IP":
++			if score > previous {
++				return fmt.Errorf("IP scores not sorted at ranks=%d,%d: %v then %v", rank-1, rank, previous, score)
++			}
++		}
++	}
++	for rank, id := range ids {
++		if id < 0 || id >= int64(nb) {
++			return fmt.Errorf("result ID=%d at rank=%d is outside collection ID range [0,%d)", id, rank, nb)
++		}
++	}
++	return nil
++}
++
++func ascendFlatContainsID(ids []int64, want int64) bool {
++	for _, id := range ids {
++		if id == want {
++			return true
++		}
++	}
++	return false
++}
++
++func ascendFlatSortedIDs(ids []int64) []int64 {
++	sorted := append([]int64(nil), ids...)
++	sort.Slice(sorted, func(i, j int) bool { return sorted[i] < sorted[j] })
++	return sorted
++}
++
++func ascendFlatDropIfExists(ctx context.Context, t *testing.T, client *milvusclient.Client, collectionName string) {
++	t.Helper()
++	if err := ascendFlatReleaseDrop(ctx, client, collectionName); err != nil {
++		t.Fatalf("cleanup collection %s: %v", collectionName, err)
++	}
++}
++
++func ascendFlatCleanupCollection(client *milvusclient.Client, collectionName string, t *testing.T) {
++	t.Helper()
++	if err := ascendFlatReleaseDrop(context.Background(), client, collectionName); err != nil {
++		t.Errorf("cleanup collection %s: %v", collectionName, err)
++	}
++}
++
++func ascendFlatReleaseDrop(ctx context.Context, client *milvusclient.Client, collectionName string) error {
++	cleanupCtx, cancel := context.WithTimeout(ctx, ascendFlatCleanupTimeout)
++	defer cancel()
++
++	exists, err := client.HasCollection(cleanupCtx, milvusclient.NewHasCollectionOption(collectionName))
++	if err != nil {
++		return fmt.Errorf("check collection: %w", err)
++	}
++	if !exists {
++		return nil
++	}
++
++	releaseErr := client.ReleaseCollection(cleanupCtx, milvusclient.NewReleaseCollectionOption(collectionName))
++	dropErr := client.DropCollection(cleanupCtx, milvusclient.NewDropCollectionOption(collectionName))
++	if dropErr != nil {
++		return fmt.Errorf("release error=%v; drop error=%w", releaseErr, dropErr)
++	}
++	if waitErr := ascendFlatWaitCollectionGone(cleanupCtx, client, collectionName); waitErr != nil {
++		return fmt.Errorf("release error=%v; wait for disappearance: %w", releaseErr, waitErr)
++	}
++	if releaseErr != nil {
++		return fmt.Errorf("release collection: %w", releaseErr)
++	}
++	return nil
++}
++
++func ascendFlatWaitCollectionGone(ctx context.Context, client *milvusclient.Client, collectionName string) error {
++	ticker := time.NewTicker(ascendFlatCleanupPollInterval)
++	defer ticker.Stop()
++
++	absentChecks := 0
++	for {
++		exists, err := client.HasCollection(ctx, milvusclient.NewHasCollectionOption(collectionName))
++		if err != nil {
++			return fmt.Errorf("check after drop: %w", err)
++		}
++		if exists {
++			absentChecks = 0
++		} else {
++			absentChecks++
++			if absentChecks >= ascendFlatCleanupStableChecks {
++				return nil
++			}
++		}
++
++		select {
++		case <-ctx.Done():
++			return ctx.Err()
++		case <-ticker.C:
++		}
++	}
++}
++
++func ascendFlatIDs(nb int) []int64 {
++	ids := make([]int64, nb)
++	for i := range ids {
++		ids[i] = int64(i)
++	}
++	return ids
++}
++
++func ascendFlatQueries(vectors [][]float32, batch int) []entity.Vector {
++	queries := make([]entity.Vector, batch)
++	for i := range queries {
++		queries[i] = entity.FloatVector(vectors[i])
++	}
++	return queries
++}
++
++func ascendFlatVectors(nb int, dimValue int) [][]float32 {
++	vectors := make([][]float32, nb)
++	for i := 0; i < nb; i++ {
++		rng := rand.New(rand.NewSource(20260704 + int64(i)*7919))
++		vec := make([]float32, dimValue)
++		for j := range vec {
++			vec[j] = rng.Float32()
++		}
++		ascendFlatNormalize(vec)
++		vectors[i] = vec
++	}
++	return vectors
++}
++
++func ascendFlatNormalize(vector []float32) {
++	var squaredNorm float64
++	for _, value := range vector {
++		squaredNorm += float64(value * value)
++	}
++	if squaredNorm == 0 {
++		return
++	}
++	norm := float32(math.Sqrt(squaredNorm))
++	for i := range vector {
++		vector[i] /= norm
++	}
++}
++
++func TestAscendFlatParser(t *testing.T) {
++	t.Run("defaults", func(t *testing.T) {
++		dims, err := ascendFlatParseDims(ascendFlatDefaultDims)
++		if err != nil {
++			t.Fatalf("parse default dims: %v", err)
++		}
++		if want := ascendFlatAllowedDims; !reflect.DeepEqual(dims, want) {
++			t.Fatalf("default dims=%v want=%v", dims, want)
++		}
++		batches, err := ascendFlatParseBatches(ascendFlatDefaultBatches)
++		if err != nil {
++			t.Fatalf("parse default batches: %v", err)
++		}
++		want := make([]int, ascendFlatMaxBatch)
++		for i := range want {
++			want[i] = i + 1
++		}
++		if !reflect.DeepEqual(batches, want) {
++			t.Fatalf("default batches=%v want=%v", batches, want)
++		}
++	})
++
++	t.Run("lists_and_interval", func(t *testing.T) {
++		got, err := ascendFlatParseBatches("1, 8,16, 32")
++		if err != nil {
++			t.Fatalf("parse list: %v", err)
++		}
++		if want := []int{1, 8, 16, 32}; !reflect.DeepEqual(got, want) {
++			t.Fatalf("list=%v want=%v", got, want)
++		}
++		got, err = ascendFlatParseBatches("4-7")
++		if err != nil {
++			t.Fatalf("parse interval: %v", err)
++		}
++		if want := []int{4, 5, 6, 7}; !reflect.DeepEqual(got, want) {
++			t.Fatalf("interval=%v want=%v", got, want)
++		}
++	})
++
++	for _, testCase := range []struct {
++		name string
++		spec string
++	}{
++		{name: "empty", spec: ""},
++		{name: "empty_token", spec: "1,,2"},
++		{name: "non_integer", spec: "1,x"},
++		{name: "descending", spec: "8-1"},
++		{name: "batch_zero", spec: "0"},
++		{name: "batch_129", spec: "129"},
++		{name: "batch_interval_out_of_bounds", spec: "1-129"},
++		{name: "duplicate_list", spec: "1,2,2"},
++		{name: "duplicate_interval", spec: "1-3,3"},
++	} {
++		t.Run(testCase.name, func(t *testing.T) {
++			if _, err := ascendFlatParseBatches(testCase.spec); err == nil {
++				t.Fatalf("parse %q unexpectedly succeeded", testCase.spec)
++			}
++		})
++	}
++
++	if _, err := ascendFlatParseDims("65"); err == nil {
++		t.Fatal("unsupported dim unexpectedly succeeded")
++	}
++}
++
++func TestAscendFlatBatchLimit(t *testing.T) {
++	if err := ascendFlatValidateBatchLimit([]int{1, 5, 10}, 10); err != nil {
++		t.Fatalf("exact max batch rejected: %v", err)
++	}
++	if err := ascendFlatValidateBatchLimit([]int{1, 5, 11}, 10); err == nil {
++		t.Fatal("batch larger than nb unexpectedly accepted")
++	}
++	if err := ascendFlatValidateBatchLimit([]int{1}, 0); err == nil {
++		t.Fatal("zero nb unexpectedly accepted")
++	}
++}
++
++func TestAscendFlatCompareResults(t *testing.T) {
++	result := func(ids []int64) milvusclient.ResultSet {
++		scores := make([]float32, len(ids))
++		return milvusclient.ResultSet{IDs: column.NewColumnInt64(ascendFlatIDField, ids), ResultCount: len(ids), Scores: scores}
++	}
++	cpu := []milvusclient.ResultSet{
++		result([]int64{0, 2, 4, 6, 8, 10, 12, 14, 16, 18}),
++		result([]int64{1, 3, 5, 7, 9, 11, 13, 15, 17, 19}),
++	}
++	npu := []milvusclient.ResultSet{
++		result([]int64{0, 18, 16, 14, 12, 10, 8, 6, 4, 2}),
++		result([]int64{1, 19, 17, 15, 13, 11, 9, 7, 5, 3}),
++	}
++	accuracy, err := ascendFlatCompareResults("L2", 64, 2, 20, cpu, npu)
++	if err != nil {
++		t.Fatalf("equivalent result sets rejected: %v", err)
++	}
++	if accuracy.top10Overlap != 20 || accuracy.top10Slots != 20 || accuracy.minQueryRecall != 1.0 {
++		t.Fatalf("exact accuracy=%+v", accuracy)
++	}
++
++	npu[1] = result([]int64{1, 3, 5, 7, 9, 11, 13, 15, 17, 18})
++	accuracy, err = ascendFlatCompareResults("IP", 128, 2, 20, cpu, npu)
++	if err != nil {
++		t.Fatalf("90%% overlap rejected: %v", err)
++	}
++	if accuracy.top10Overlap != 19 || accuracy.top10Slots != 20 || accuracy.minQueryRecall != 0.9 {
++		t.Fatalf("90%% accuracy=%+v", accuracy)
++	}
++
++	npu[1] = result([]int64{1, 3, 5, 7, 9, 11, 13, 14, 16, 18})
++	_, err = ascendFlatCompareResults("IP", 128, 2, 20, cpu, npu)
++	if err == nil || !strings.Contains(err.Error(), "metric=IP dim=128 batch=2 query=all") || !strings.Contains(err.Error(), "aggregate top10 recall") {
++		t.Fatalf("low recall error=%v", err)
++	}
++
++	duplicate := result([]int64{0, 2, 2, 6, 8, 10, 12, 14, 16, 18})
++	_, err = ascendFlatCompareResults("L2", 64, 1, 20, []milvusclient.ResultSet{duplicate}, []milvusclient.ResultSet{cpu[0]})
++	if err == nil || !strings.Contains(err.Error(), "metric=L2 dim=64 batch=1 query=0") || !strings.Contains(err.Error(), "duplicate") {
++		t.Fatalf("duplicate error=%v", err)
++	}
++}
++
++func TestAscendFlatCompareResultsRejectsInvalidDistanceAndIDs(t *testing.T) {
++	const nb = 10
++	validIDs := []int64{0, 1, 2, 3, 4, 5, 6, 7, 8, 9}
++	validScores := []float32{1, 1, 1, 1, 1, 1, 1, 1, 1, 1}
++	result := func(ids []int64, scores []float32) milvusclient.ResultSet {
++		return milvusclient.ResultSet{
++			IDs:         column.NewColumnInt64(ascendFlatIDField, ids),
++			ResultCount: len(ids),
++			Scores:      scores,
++		}
++	}
++	validResult := func() milvusclient.ResultSet {
++		return result(append([]int64(nil), validIDs...), append([]float32(nil), validScores...))
++	}
++	replaceScores := func(scores []float32) func(milvusclient.ResultSet) milvusclient.ResultSet {
++		return func(r milvusclient.ResultSet) milvusclient.ResultSet {
++			r.Scores = append([]float32(nil), scores...)
++			return r
++		}
++	}
++	replaceID := func(id int64) func(milvusclient.ResultSet) milvusclient.ResultSet {
++		return func(r milvusclient.ResultSet) milvusclient.ResultSet {
++			ids := append([]int64(nil), validIDs...)
++			ids[1] = id
++			r.IDs = column.NewColumnInt64(ascendFlatIDField, ids)
++			return r
++		}
++	}
++
++	tests := []struct {
++		name      string
++		metric    string
++		side      string
++		mutate    func(milvusclient.ResultSet) milvusclient.ResultSet
++		wantError string
++	}{
++		{name: "cpu_missing_scores", metric: "L2", side: "CPU", mutate: replaceScores(nil), wantError: "score count=0 want=10"},
++		{name: "npu_short_scores", metric: "IP", side: "NPU", mutate: replaceScores(make([]float32, 9)), wantError: "score count=9 want=10"},
++		{name: "cpu_nan", metric: "L2", side: "CPU", mutate: replaceScores([]float32{1, float32(math.NaN()), 1, 1, 1, 1, 1, 1, 1, 1}), wantError: "not finite"},
++		{name: "npu_positive_inf", metric: "IP", side: "NPU", mutate: replaceScores([]float32{1, float32(math.Inf(1)), 1, 1, 1, 1, 1, 1, 1, 1}), wantError: "not finite"},
++		{name: "cpu_negative_inf", metric: "L2", side: "CPU", mutate: replaceScores([]float32{1, float32(math.Inf(-1)), 1, 1, 1, 1, 1, 1, 1, 1}), wantError: "not finite"},
++		{name: "npu_l2_reverse", metric: "L2", side: "NPU", mutate: replaceScores([]float32{1, 3, 2, 4, 5, 6, 7, 8, 9, 10}), wantError: "L2 scores not sorted"},
++		{name: "cpu_ip_reverse", metric: "IP", side: "CPU", mutate: replaceScores([]float32{10, 8, 9, 7, 6, 5, 4, 3, 2, 1}), wantError: "IP scores not sorted"},
++		{name: "cpu_negative_id", metric: "L2", side: "CPU", mutate: replaceID(-1), wantError: "outside collection ID range"},
++		{name: "npu_id_at_nb", metric: "IP", side: "NPU", mutate: replaceID(nb), wantError: "outside collection ID range"},
++		{name: "cpu_equal_l2_scores", metric: "L2", side: "CPU", mutate: replaceScores(validScores), wantError: ""},
++		{name: "npu_equal_ip_scores", metric: "IP", side: "NPU", mutate: replaceScores(validScores), wantError: ""},
++	}
++
++	for _, testCase := range tests {
++		t.Run(testCase.name, func(t *testing.T) {
++			cpuResults := []milvusclient.ResultSet{validResult()}
++			npuResults := []milvusclient.ResultSet{validResult()}
++			if testCase.side == "CPU" {
++				cpuResults[0] = testCase.mutate(cpuResults[0])
++			} else {
++				npuResults[0] = testCase.mutate(npuResults[0])
++			}
++			_, err := ascendFlatCompareResults(testCase.metric, 64, 1, nb, cpuResults, npuResults)
++			if testCase.wantError == "" {
++				if err != nil {
++					t.Fatalf("valid equal-score result rejected: %v", err)
++				}
++				return
++			}
++			if err == nil {
++				t.Fatalf("invalid %s result unexpectedly accepted", testCase.side)
++			}
++			context := fmt.Sprintf("metric=%s dim=64 batch=1 query=0 %s", testCase.metric, testCase.side)
++			if !strings.Contains(err.Error(), context) || !strings.Contains(err.Error(), testCase.wantError) {
++				t.Fatalf("error=%v want context=%q detail=%q", err, context, testCase.wantError)
++			}
++		})
++	}
++
++	_, err := ascendFlatCompareResults("COSINE", 64, 1, nb, []milvusclient.ResultSet{validResult()}, []milvusclient.ResultSet{validResult()})
++	if err == nil || !strings.Contains(err.Error(), "metric=COSINE dim=64 batch=1 query=all") || !strings.Contains(err.Error(), "unsupported metric") {
++		t.Fatalf("unknown metric error=%v", err)
++	}
++}
++
++func TestAscendFlatCheckIndexReady(t *testing.T) {
++	indexDescription := func(name string, state commonpb.IndexState, indexedRows, totalRows, pendingRows int64) milvusclient.IndexDescription {
++		return milvusclient.IndexDescription{
++			Index:            index.NewGenericIndex(name, nil),
++			State:            index.IndexState(state),
++			IndexedRows:      indexedRows,
++			TotalRows:        totalRows,
++			PendingIndexRows: pendingRows,
++		}
++	}
++
++	tests := []struct {
++		name          string
++		indexName     string
++		expectedRows  int64
++		description   milvusclient.IndexDescription
++		wantErrorText string
++	}{
++		{
++			name:         "fully_indexed",
++			indexName:    "flat_index_complete",
++			expectedRows: 7,
++			description:  indexDescription("flat_index_complete", commonpb.IndexState_Finished, 7, 7, 0),
++		},
++		{
++			name:          "zero_indexed_rows",
++			indexName:     "flat_index_zero",
++			expectedRows:  8,
++			description:   indexDescription("flat_index_zero", commonpb.IndexState_Finished, 0, 8, 8),
++			wantErrorText: "indexed rows",
++		},
++		{
++			name:          "partially_indexed_rows",
++			indexName:     "flat_index_partial",
++			expectedRows:  11,
++			description:   indexDescription("flat_index_partial", commonpb.IndexState_Finished, 6, 11, 5),
++			wantErrorText: "indexed rows",
++		},
++		{
++			name:          "total_rows_mismatch",
++			indexName:     "flat_index_total_mismatch",
++			expectedRows:  13,
++			description:   indexDescription("flat_index_total_mismatch", commonpb.IndexState_Finished, 13, 12, 0),
++			wantErrorText: "total rows",
++		},
++		{
++			name:          "pending_index_rows",
++			indexName:     "flat_index_pending",
++			expectedRows:  17,
++			description:   indexDescription("flat_index_pending", commonpb.IndexState_Finished, 17, 17, 2),
++			wantErrorText: "pending index rows",
++		},
++		{
++			name:          "failed",
++			indexName:     "flat_index_failed",
++			expectedRows:  19,
++			description:   indexDescription("flat_index_failed", commonpb.IndexState_Failed, 0, 19, 19),
++			wantErrorText: "Failed",
++		},
++	}
++
++	for _, testCase := range tests {
++		t.Run(testCase.name, func(t *testing.T) {
++			var callbackContext context.Context
++			err := ascendFlatCheckIndexReady(context.Background(), testCase.indexName, testCase.expectedRows, func(ctx context.Context) (milvusclient.IndexDescription, error) {
++				callbackContext = ctx
++				return testCase.description, nil
++			})
++			if testCase.wantErrorText == "" {
++				if err != nil {
++					t.Fatalf("fully indexed description rejected: %v", err)
++				}
++				if callbackContext == nil {
++					t.Fatal("describe callback did not receive a context")
++				}
++				if _, ok := callbackContext.Deadline(); !ok {
++					t.Fatal("describe callback context has no deadline")
++				}
++				return
++			}
++			if err == nil || !strings.Contains(err.Error(), testCase.wantErrorText) {
++				t.Fatalf("error=%v want text=%q", err, testCase.wantErrorText)
++			}
++		})
++	}
++}
++
++func TestAscendFlatCheckIndexReadyDescribeError(t *testing.T) {
++	wantErr := errors.New("describe unavailable")
++	err := ascendFlatCheckIndexReady(context.Background(), "flat_index_describe_error", 3, func(context.Context) (milvusclient.IndexDescription, error) {
++		return milvusclient.IndexDescription{}, wantErr
++	})
++	if err == nil || !errors.Is(err, wantErr) || !strings.Contains(err.Error(), "describe index") {
++		t.Fatalf("describe error=%v, want wrapped describe error", err)
++	}
++}
++
++func TestAscendFlatCheckIndexReadyContext(t *testing.T) {
++	t.Run("canceled", func(t *testing.T) {
++		ctx, cancel := context.WithCancel(context.Background())
++		cancel()
++		called := false
++		err := ascendFlatCheckIndexReady(ctx, "flat_index_canceled", 1, func(context.Context) (milvusclient.IndexDescription, error) {
++			called = true
++			return milvusclient.IndexDescription{}, nil
++		})
++		if !errors.Is(err, context.Canceled) {
++			t.Fatalf("error=%v, want context canceled", err)
++		}
++		if called {
++			t.Fatal("describe callback ran after parent cancellation")
++		}
++	})
++
++	t.Run("deadline", func(t *testing.T) {
++		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
++		defer cancel()
++		err := ascendFlatCheckIndexReady(ctx, "flat_index_timeout", 2, func(ctx context.Context) (milvusclient.IndexDescription, error) {
++			<-ctx.Done()
++			return milvusclient.IndexDescription{}, ctx.Err()
++		})
++		if !errors.Is(err, context.DeadlineExceeded) {
++			t.Fatalf("error=%v, want context deadline exceeded", err)
++		}
++	})
++}
++
++func TestAscendFlatResultIDsRejectsInvalidCount(t *testing.T) {
++	result := milvusclient.ResultSet{
++		IDs:         column.NewColumnInt64(ascendFlatIDField, []int64{0, 1}),
++		ResultCount: 1,
++	}
++	if _, err := ascendFlatResultIDs(result, 2); err == nil || !strings.Contains(err.Error(), "result count field") {
++		t.Fatalf("ResultCount mismatch error=%v", err)
++	}
++
++	result = milvusclient.ResultSet{
++		IDs:         column.NewColumnInt64(ascendFlatIDField, []int64{0, 1, 1}),
++		ResultCount: 3,
++	}
++	if _, err := ascendFlatResultIDs(result, 3); err == nil || !strings.Contains(err.Error(), "duplicate") {
++		t.Fatalf("duplicate ID error=%v", err)
++	}
++}

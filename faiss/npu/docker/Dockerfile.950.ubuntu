@@ -1,0 +1,26 @@
+ARG CANN_VERSION=9.2.0
+FROM swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:${CANN_VERSION}-950-ubuntu22.04-py3.12
+ARG CANN_VERSION
+ARG FAISS_ASCEND_WHEEL_URL
+ARG FAISS_PIP_INDEX_URL=https://repo.huaweicloud.com/repository/pypi/simple
+ARG FAISS_PIP_DEFAULT_TIMEOUT=120
+ARG FAISS_PIP_RETRIES=10
+
+LABEL org.opencontainers.image.source="https://gitcode.com/Ascend/faiss" \
+    org.opencontainers.image.version="${CANN_VERSION}" \
+    org.opencontainers.image.description="Faiss NPU build image for Ascend A5 on Ubuntu 22.04" \
+    maintainer="Ascend/faiss maintainers"
+
+ENV ASCEND_CUSTOM_OPP_PATH=${ASCEND_HOME_PATH}/opp/vendors/faiss_npu_math \
+    LD_LIBRARY_PATH=${ASCEND_HOME_PATH}/opp/vendors/faiss_npu_math/op_api/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}
+
+WORKDIR /opt/faiss
+
+COPY faiss/npu/docker/install_whl.sh /tmp/install_whl.sh
+RUN FAISS_ASCEND_WHEEL_URL="${FAISS_ASCEND_WHEEL_URL}" \
+    PIP_INDEX_URL="${FAISS_PIP_INDEX_URL}" \
+    PIP_DEFAULT_TIMEOUT="${FAISS_PIP_DEFAULT_TIMEOUT}" \
+    PIP_RETRIES="${FAISS_PIP_RETRIES}" \
+    bash /tmp/install_whl.sh && rm -f /tmp/install_whl.sh
+
+CMD ["/bin/bash"]

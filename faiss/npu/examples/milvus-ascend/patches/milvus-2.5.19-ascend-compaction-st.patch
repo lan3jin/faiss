@@ -1,0 +1,3611 @@
+diff --git a/tests/go_client/ascend/perf_test/ascend_flat_compaction_logic_test.go b/tests/go_client/ascend/perf_test/ascend_flat_compaction_logic_test.go
+new file mode 100644
+index 0000000000..9e677be383
+--- /dev/null
++++ b/tests/go_client/ascend/perf_test/ascend_flat_compaction_logic_test.go
+@@ -0,0 +1,738 @@
++package main
++
++// Pure-logic tests for the merged-rebuild judgements.
++//
++// These cover the decisions in ascend_flat_compaction_rebuild_test.go without a
++// Milvus connection. They call the very same helpers the real test uses, so a
++// change to a decision is covered here rather than being restated in a second
++// place.
++//
++// Run offline:
++//   cd <milvus-tree>/tests/go_client
++//   GO111MODULE=on GOPROXY=off go test ./ascend/perf_test/ -run TestAscendCompact -count=1 -v
++
++import (
++	"context"
++	"errors"
++	"math"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/milvus-io/milvus-proto/go-api/v2/commonpb"
++	"github.com/milvus-io/milvus/client/v2/index"
++	"github.com/milvus-io/milvus/client/v2/milvusclient"
++)
++
++func TestAscendCompactAssessSegments(t *testing.T) {
++	before := map[int64]int64{101: 25000, 102: 25000, 103: 25000, 104: 25000}
++
++	cases := []struct {
++		name    string
++		after   map[int64]int64
++		wantErr string
++	}{
++		{
++			name:  "one merged target segment with the full row count",
++			after: map[int64]int64{201: 100000},
++		},
++		{
++			name:    "two 50000-row segments must not pass as one 100000-row segment",
++			after:   map[int64]int64{201: 50000, 202: 50000},
++			wantErr: "instead of one merged segment",
++		},
++		{
++			name:    "a pre-compaction segment left in place",
++			after:   map[int64]int64{101: 25000, 201: 75000},
++			wantErr: "did not retire",
++		},
++		{
++			name:    "no new segment at all",
++			after:   map[int64]int64{101: 25000, 102: 25000, 103: 25000, 104: 25000},
++			wantErr: "no new segment",
++		},
++		{
++			name:    "single new segment with the wrong row count",
++			after:   map[int64]int64{201: 99998},
++			wantErr: "want exactly 100000",
++		},
++	}
++	for _, tc := range cases {
++		tc := tc
++		t.Run(tc.name, func(t *testing.T) {
++			verdict, err := ascendCompactAssessSegments(before, tc.after, 100000)
++			if tc.wantErr == "" {
++				if err != nil {
++					t.Fatalf("unexpected error: %v", err)
++				}
++				if verdict.NewSegments != 1 || verdict.RetiredSegments != len(before) {
++					t.Fatalf("verdict = %+v, want one new segment and %d retired", verdict, len(before))
++				}
++				if verdict.TargetRows != 100000 {
++					t.Fatalf("TargetRows = %d, want 100000", verdict.TargetRows)
++				}
++				return
++			}
++			if err == nil {
++				t.Fatalf("expected an error containing %q, got success (%+v)", tc.wantErr, verdict)
++			}
++			if !strings.Contains(err.Error(), tc.wantErr) {
++				t.Fatalf("error %q does not contain %q", err.Error(), tc.wantErr)
++			}
++		})
++	}
++}
++
++func TestAscendCompactCheckInitialSegments(t *testing.T) {
++	full := map[int64]int64{1: 10, 2: 10, 3: 10, 4: 10}
++	if err := ascendCompactCheckInitialSegments(full, 4); err != nil {
++		t.Fatalf("four segments should satisfy want=4: %v", err)
++	}
++	if err := ascendCompactCheckInitialSegments(full, 5); err == nil {
++		t.Fatal("four segments must not satisfy want=5")
++	} else if !strings.Contains(err.Error(), "need at least 5") {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	// Fewer than required is an error, never a warning the test continues past.
++	if err := ascendCompactCheckInitialSegments(map[int64]int64{1: 100000}, 4); err == nil {
++		t.Fatal("a single segment must not satisfy want=4")
++	}
++}
++
++func TestAscendCompactCompareTopK(t *testing.T) {
++	// Cases are built from the real producer: the reference comes from
++	// ascendCompactExactNeighbours over generated vectors, not from a hand-made
++	// array, so the producer/comparator integration is what is exercised.
++	type built struct {
++		reference []ascendCompactNeighbour
++		ids       []int64
++		distances []float32
++	}
++	build := func(t *testing.T, vectors [][]float32, query []float32) built {
++		t.Helper()
++		reference := ascendCompactExactNeighbours(vectors, query)
++		b := built{reference: reference}
++		for _, r := range reference {
++			b.ids = append(b.ids, r.ID)
++			b.distances = append(b.distances, float32(r.Distance))
++		}
++		return b
++	}
++
++	// A small set with three equidistant candidates, produced by the real
++	// generator: rows 0, 1 and 4096 share component 0 and differ only in
++	// component 1, so a query on that pair sees several distinct distances.
++	dim := 8
++	vectors := ascendCompactVectors(4097, dim)
++	query := ascendCompactQueries(1, dim)[0]
++
++	t.Run("the reference itself is accepted", func(t *testing.T) {
++		b := build(t, vectors, query)
++		match, err := ascendCompactCompareTopK(b.reference, b.ids, b.distances, 10, 1e-6)
++		if err != nil {
++			t.Fatalf("the reference must be accepted against itself: %v", err)
++		}
++		if match.DistanceMatches != 10 {
++			t.Fatalf("matched %d of 10 distances", match.DistanceMatches)
++		}
++	})
++
++	t.Run("k=1 with equidistant candidates accepts any of them", func(t *testing.T) {
++		b := build(t, vectors, query)
++		// Find the neighbours tied with the nearest one.
++		nearest := b.reference[0].Distance
++		var tied []int64
++		for _, r := range b.reference {
++			if r.Distance <= nearest+1e-9 {
++				tied = append(tied, r.ID)
++			}
++		}
++		if len(tied) < 1 {
++			t.Fatal("no nearest neighbour found")
++		}
++		// Returning any tied candidate must pass; returning one of them is only
++		// possible because the reference is not truncated.
++		for _, id := range tied {
++			match, err := ascendCompactCompareTopK(
++				b.reference, []int64{id}, []float32{float32(nearest)}, 1, 1e-6)
++			if err != nil {
++				t.Fatalf("tied neighbour %d must be accepted at k=1: %v", id, err)
++			}
++			_ = match
++		}
++	})
++
++	t.Run("swapped distances are rejected", func(t *testing.T) {
++		b := build(t, vectors, query)
++		if b.reference[0].Distance == b.reference[1].Distance {
++			t.Skip("the two nearest distances are equal; the swap check needs distinct values")
++		}
++		ids := []int64{b.ids[0], b.ids[1]}
++		distances := []float32{b.distances[1], b.distances[0]}
++		if _, err := ascendCompactCompareTopK(b.reference, ids, distances, 2, 1e-6); err == nil {
++			t.Fatal("a swapped pair must be rejected")
++		}
++	})
++
++	t.Run("a repeated id is rejected", func(t *testing.T) {
++		b := build(t, vectors, query)
++		ids := []int64{b.ids[0], b.ids[0]}
++		distances := []float32{b.distances[0], b.distances[0]}
++		if _, err := ascendCompactCompareTopK(b.reference, ids, distances, 2, 1e-6); err == nil {
++			t.Fatal("a repeated id must be rejected")
++		}
++	})
++
++	t.Run("a missing closer neighbour is rejected", func(t *testing.T) {
++		b := build(t, vectors, query)
++		// Drop the nearest neighbour and pad with the next ones: the promoted
++		// candidates are legal neighbours but a strictly closer one is missing.
++		ids := append([]int64{}, b.ids[1:4]...)
++		distances := append([]float32{}, b.distances[1:4]...)
++		if _, err := ascendCompactCompareTopK(b.reference, ids, distances, 3, 1e-6); err == nil {
++			t.Fatal("omitting a strictly closer neighbour must be rejected")
++		}
++	})
++
++	t.Run("equidistant neighbours may swap", func(t *testing.T) {
++		// Find two neighbours at the same distance that both fall inside the
++		// first k, with an unambiguous boundary, using the real producer.
++		b := build(t, vectors, query)
++		var tieAt = -1
++		for i := 2; i < len(b.reference); i++ {
++			if math.Abs(b.reference[i].Distance-b.reference[i-1].Distance) <= 1e-9 &&
++				math.Abs(b.reference[i].Distance-b.reference[i+1].Distance) > 1e-6 {
++				tieAt = i
++				break
++			}
++		}
++		if tieAt < 0 {
++			t.Skip("the generated set has no interior equidistant pair for this query")
++		}
++		k := tieAt + 1
++		ids := append([]int64{}, b.ids[:k]...)
++		distances := append([]float32{}, b.distances[:k]...)
++		ids[tieAt-1], ids[tieAt] = ids[tieAt], ids[tieAt-1]
++		match, err := ascendCompactCompareTopK(b.reference, ids, distances, k, 1e-6)
++		if err != nil {
++			t.Fatalf("an equidistant swap must be accepted: %v", err)
++		}
++		if !match.SameSet {
++			t.Fatal("the swapped result is still the same set")
++		}
++		if match.Exact {
++			t.Fatal("a sequence with a swapped equidistant pair is not positionally exact")
++		}
++	})
++
++	t.Run("a wrong id-distance pairing is rejected", func(t *testing.T) {
++		b := build(t, vectors, query)
++		ids := []int64{b.ids[0], b.ids[1]}
++		// Both ids are legal top-2 members, but the distance of the first is
++		// attached to the second.
++		distances := []float32{b.distances[0], b.distances[0]}
++		if _, err := ascendCompactCompareTopK(b.reference, ids, distances, 2, 1e-6); err == nil {
++			t.Fatal("a wrong pairing must be rejected")
++		}
++	})
++
++	t.Run("NaN and Inf are rejected", func(t *testing.T) {
++		b := build(t, vectors, query)
++		for _, bad := range []float32{float32(math.NaN()), float32(math.Inf(1))} {
++			ids := []int64{b.ids[0], b.ids[1]}
++			distances := []float32{b.distances[0], bad}
++			err := func() error {
++				_, err := ascendCompactCompareTopK(b.reference, ids, distances, 2, 1e-6)
++				return err
++			}()
++			if err == nil || !strings.Contains(err.Error(), "non-finite") {
++				t.Fatalf("a non-finite distance must be rejected as non-finite, got %v", err)
++			}
++		}
++	})
++
++	t.Run("an invalid tolerance and an invalid k are rejected", func(t *testing.T) {
++		b := build(t, vectors, query)
++		if _, err := ascendCompactCompareTopK(b.reference, b.ids, b.distances, 2, 0); err == nil {
++			t.Fatal("a zero tolerance must be rejected")
++		}
++		if _, err := ascendCompactCompareTopK(b.reference, b.ids, b.distances, 2, -1); err == nil {
++			t.Fatal("a negative tolerance must be rejected")
++		}
++		if _, err := ascendCompactCompareTopK(b.reference, b.ids, b.distances, 2, math.NaN()); err == nil {
++			t.Fatal("a NaN tolerance must be rejected")
++		}
++		if _, err := ascendCompactCompareTopK(b.reference, b.ids, b.distances, 0, 1e-6); err == nil {
++			t.Fatal("k=0 must be rejected")
++		}
++	})
++
++	t.Run("too few slots is rejected", func(t *testing.T) {
++		b := build(t, vectors, query)
++		if _, err := ascendCompactCompareTopK(b.reference, b.ids[:1], b.distances[:1], 2, 1e-6); err == nil {
++			t.Fatal("fewer than k results must be rejected")
++		}
++	})
++}
++
++func TestAscendCompactParseDurations(t *testing.T) {
++	env := func(values map[string]string) func(string) string {
++		return func(key string) string { return values[key] }
++	}
++
++	if _, _, err := ascendCompactParseDurations(env(map[string]string{})); err != nil {
++		t.Fatalf("defaults must parse: %v", err)
++	}
++	overall, indexReady, err := ascendCompactParseDurations(env(map[string]string{
++		"ASCEND_COMPACT_TIMEOUT":       "90m",
++		"ASCEND_COMPACT_INDEX_TIMEOUT": "45m",
++	}))
++	if err != nil {
++		t.Fatalf("valid durations must parse: %v", err)
++	}
++	if overall != 90*time.Minute || indexReady != 45*time.Minute {
++		t.Fatalf("parsed %v / %v, want 90m / 45m", overall, indexReady)
++	}
++
++	for _, bad := range []map[string]string{
++		{"ASCEND_COMPACT_TIMEOUT": "4 hours"},
++		{"ASCEND_COMPACT_TIMEOUT": "0"},
++		{"ASCEND_COMPACT_TIMEOUT": "-5m"},
++		{"ASCEND_COMPACT_INDEX_TIMEOUT": "abc"},
++		{"ASCEND_COMPACT_INDEX_TIMEOUT": "0s"},
++	} {
++		if _, _, err := ascendCompactParseDurations(env(bad)); err == nil {
++			t.Fatalf("invalid durations %v must be rejected", bad)
++		}
++	}
++}
++
++func TestAscendCompactWaitIndexReady(t *testing.T) {
++	describe := func(state index.IndexState, indexed, total int64) func(context.Context) (milvusclient.IndexDescription, error) {
++		return func(context.Context) (milvusclient.IndexDescription, error) {
++			return milvusclient.IndexDescription{State: state, IndexedRows: indexed, TotalRows: total}, nil
++		}
++	}
++	// Same as describe, with pending rows set: the state a merged segment was
++	// observed in when the wait predicate disagreed with the final judgement.
++	describePending := func(state index.IndexState, indexed, total, pending int64) func(context.Context) (milvusclient.IndexDescription, error) {
++		return func(context.Context) (milvusclient.IndexDescription, error) {
++			return milvusclient.IndexDescription{
++				State: state, IndexedRows: indexed, TotalRows: total, PendingIndexRows: pending,
++			}, nil
++		}
++	}
++	finished := index.IndexState(commonpb.IndexState_Finished)
++
++	ctx := context.Background()
++	// Ready: must return immediately.
++	if err := ascendCompactWaitIndexReady(ctx, describe(finished, 100000, 100000),
++		"c", "i", 100000, 50*time.Millisecond, time.Millisecond); err != nil {
++		t.Fatalf("a finished index with all rows indexed must be accepted: %v", err)
++	}
++	// Not finished: must time out with a report naming the observed state.
++	err := ascendCompactWaitIndexReady(ctx, describe(index.IndexState(0), 0, 100000),
++		"c", "i", 100000, 20*time.Millisecond, time.Millisecond)
++	if err == nil {
++		t.Fatal("an index that never finishes must not be accepted")
++	}
++	if !strings.Contains(err.Error(), "last observed") {
++		t.Fatalf("the timeout must report the observed state, got: %v", err)
++	}
++	// Finished but not every row indexed: must still wait and then time out.
++	if err := ascendCompactWaitIndexReady(ctx, describe(finished, 99999, 100000),
++		"c", "i", 100000, 20*time.Millisecond, time.Millisecond); err == nil {
++		t.Fatal("an index with unindexed rows must not be accepted")
++	}
++	// Finished with every row indexed BUT pending rows still reported must not be
++	// accepted: this is the exact shape the 2000-row run stopped on
++	// (state=Finished total=N indexed=N pending=N). The final assessment already
++	// required pending == 0, so accepting it here let the wait pass and the
++	// judgement fail later.
++	if err := ascendCompactWaitIndexReady(ctx, describePending(finished, 100000, 100000, 100000),
++		"c", "i", 100000, 20*time.Millisecond, time.Millisecond); err == nil {
++		t.Fatal("an index that still reports pending rows must not be accepted as ready")
++	}
++	if err := ascendCompactWaitIndexReady(ctx, describePending(finished, 100000, 100000, 1),
++		"c", "i", 100000, 20*time.Millisecond, time.Millisecond); err == nil {
++		t.Fatal("even one pending row must not be accepted as ready")
++	}
++	// ...and the same description with pending==0 is accepted, so the case above
++	// is about pending rows and not about the helper rejecting everything.
++	if err := ascendCompactWaitIndexReady(ctx, describePending(finished, 100000, 100000, 0),
++		"c", "i", 100000, 50*time.Millisecond, time.Millisecond); err != nil {
++		t.Fatalf("a finished index with no pending rows must be accepted: %v", err)
++	}
++	// The timeout message must name the pending count so a failure is diagnosable.
++	errPending := ascendCompactWaitIndexReady(ctx, describePending(finished, 100000, 100000, 7),
++		"c", "i", 100000, 20*time.Millisecond, time.Millisecond)
++	if errPending == nil || !strings.Contains(errPending.Error(), "pending_rows=7") {
++		t.Fatalf("the timeout must report the observed pending rows, got: %v", errPending)
++	}
++
++	// A DescribeIndex error is retried, then reported.
++	if err := ascendCompactWaitIndexReady(ctx,
++		func(context.Context) (milvusclient.IndexDescription, error) {
++			return milvusclient.IndexDescription{}, errors.New("rpc failed")
++		}, "c", "i", 100000, 20*time.Millisecond, time.Millisecond); err == nil {
++		t.Fatal("a failing DescribeIndex must not be accepted")
++	}
++}
++
++// The generator must be exact, bounded and unique for the default row count.
++//
++// This is a streaming audit, so checking all 100000 rows does not materialise a
++// 300 MiB matrix. The earlier generator repeated row 8 at row 67592 and let a
++// query's sum of squares reach ~5.0e7, far beyond the largest finite binary16
++// value (65504) that the product's Half norm output uses.
++func TestAscendCompactAuditData(t *testing.T) {
++	const rows = ascendCompactDefaultRows
++	const dim = ascendCompactDefaultDim
++
++	audit := ascendCompactAuditData(rows, dim)
++	t.Logf("ASCEND_COMPACT_DATA_AUDIT rows=%d dim=%d max_abs=%g max_row_norm_sq=%g half_limit=%g anchors=%d",
++		audit.Rows, audit.Dim, audit.MaxAbsComponent, audit.MaxRowNormSquared,
++		audit.HalfNormLimit, audit.AnchorPairsSeen)
++
++	if audit.Dim != dim || audit.Rows != rows {
++		t.Fatalf("audit covered %d rows x %d dims, want %d x %d",
++			audit.Rows, audit.Dim, rows, dim)
++	}
++	if audit.NonExactComponents != 0 {
++		t.Fatalf("%d component(s) are not exactly representable in binary16", audit.NonExactComponents)
++	}
++	if audit.MaxAbsComponent > ascendCompactMaxComponentBound {
++		t.Fatalf("max |component| is %g, above the declared bound %g",
++			audit.MaxAbsComponent, ascendCompactMaxComponentBound)
++	}
++	if audit.NormOverflowRows != 0 {
++		t.Fatalf("%d row(s) have a sum of squares above the largest finite binary16 value (%g); "+
++			"the product computes and stores the norm as Half, so this would overflow to +Inf",
++			audit.NormOverflowRows, audit.HalfNormLimit)
++	}
++	if audit.MaxRowNormSquared*1.0001 < 0 {
++		t.Fatal("unreachable: keeps the unused-variable check honest")
++	}
++	if rows > ascendCompactUniqueRows {
++		t.Fatalf("the generator only identifies %d rows uniquely but %d were requested",
++			ascendCompactUniqueRows, rows)
++	}
++	if audit.RowsAboveUniqueSize != 0 {
++		t.Fatalf("%d row(s) are above the unique row count %d",
++			audit.RowsAboveUniqueSize, ascendCompactUniqueRows)
++	}
++	if audit.DuplicateAnchors != 0 {
++		t.Fatalf("%d row(s) share an anchor pair with an earlier row, so vectors are not unique",
++			audit.DuplicateAnchors)
++	}
++	if audit.AnchorPairsSeen != rows {
++		t.Fatalf("only %d distinct anchor pairs for %d rows", audit.AnchorPairsSeen, rows)
++	}
++
++	// Every query must be finite and inside the same bounds; queries are also
++	// stored-compatible values, so their sums of squares feed the product path.
++	queries := ascendCompactQueries(2, dim)
++	for qi, q := range queries {
++		var norm float64
++		for j, v := range q {
++			if ascendCompactFloat16ToFloat32(ascendCompactFloat32ToFloat16(v)) != v {
++				t.Fatalf("query %d component %d is not exactly representable: %g", qi, j, v)
++			}
++			norm += float64(v) * float64(v)
++		}
++		if norm > audit.HalfNormLimit {
++			t.Fatalf("query %d has sum of squares %g above the Half limit %g", qi, norm, audit.HalfNormLimit)
++		}
++	}
++
++	// The exact counterexample from the review: the old generator made row 8 and
++	// row 67592 element-wise identical. They must differ now.
++	for j := 0; j < dim; j++ {
++		if ascendCompactValue(8, j) != ascendCompactValue(67592, j) {
++			break
++		}
++		if j == dim-1 {
++			t.Fatal("rows 8 and 67592 are still element-wise identical")
++		}
++	}
++}
++
++// The reference producer must be usable for the comparison: it returns the full
++// order, so the comparator can find the boundary and every tied neighbour.
++func TestAscendCompactReferenceProducer(t *testing.T) {
++	vectors := ascendCompactVectors(64, 8)
++	query := ascendCompactQueries(1, 8)[0]
++	reference := ascendCompactExactNeighbours(vectors, query)
++	if len(reference) != len(vectors) {
++		t.Fatalf("reference returned %d of %d neighbours", len(reference), len(vectors))
++	}
++	seen := make(map[int64]bool, len(reference))
++	for i, r := range reference {
++		if i > 0 && r.Distance < reference[i-1].Distance {
++			t.Fatalf("reference is not ordered at rank %d", i)
++		}
++		if seen[r.ID] {
++			t.Fatalf("reference contains id %d twice", r.ID)
++		}
++		seen[r.ID] = true
++	}
++	// The comparator must accept the whole reference at any k up to its length.
++	for _, k := range []int{1, 2, 10, len(reference)} {
++		ids := make([]int64, k)
++		distances := make([]float32, k)
++		for i := 0; i < k; i++ {
++			ids[i] = reference[i].ID
++			distances[i] = float32(reference[i].Distance)
++		}
++		if _, err := ascendCompactCompareTopK(reference, ids, distances, k, 1e-6); err != nil {
++			t.Fatalf("k=%d: the reference must be accepted against itself: %v", k, err)
++		}
++	}
++}
++
++// The target-segment evidence judgement must distinguish what the client can
++// see from what it cannot, and must never report completion it cannot support.
++func TestAscendCompactAssessEvidence(t *testing.T) {
++	inputs := map[int64]int64{101: 25000, 102: 25000, 103: 25000, 104: 25000}
++	merged := map[int64]int64{201: 100000}
++	boolPtr := func(v bool) *bool { return &v }
++
++	base := func() ascendCompactEvidence {
++		return ascendCompactEvidence{
++			InputsBefore:        inputs,
++			InputsIndexed:       true,
++			SegmentsAfter:       merged,
++			TargetRows:          100000,
++			CompactionID:        7,
++			CompactionCompleted: true,
++			IndexFinished:       true,
++			IndexedRows:         100000,
++			TotalRows:           100000,
++			PendingIndexRows:    0,
++		}
++	}
++
++	t.Run("complete evidence", func(t *testing.T) {
++		e := base()
++		e.Segment = ascendCompactSegmentEvidence{
++			BuildFinished:            boolPtr(true),
++			LoadedAndServed:          boolPtr(true),
++			InputsRetiredFromServing: boolPtr(true),
++		}
++		v, err := ascendCompactAssessEvidence(e)
++		if err != nil {
++			t.Fatalf("complete evidence must be accepted: %v", err)
++		}
++		if v.Level != ascendCompactEvidenceComplete {
++			t.Fatalf("level = %s, want %s", v.Level, ascendCompactEvidenceComplete)
++		}
++	})
++
++	t.Run("collection aggregate ready but the target segment unknown stays pending", func(t *testing.T) {
++		e := base() // no segment-level facts at all
++		v, err := ascendCompactAssessEvidence(e)
++		if err != nil {
++			t.Fatalf("unknown segment facts are a gap, not a failure: %v", err)
++		}
++		if v.Level != ascendCompactEvidencePending {
++			t.Fatalf("level = %s, want %s", v.Level, ascendCompactEvidencePending)
++		}
++		if len(v.Missing) != 3 {
++			t.Fatalf("missing = %v, want the three segment-level facts", v.Missing)
++		}
++	})
++
++	t.Run("input segments still serving is a failure", func(t *testing.T) {
++		e := base()
++		e.Segment = ascendCompactSegmentEvidence{
++			BuildFinished:            boolPtr(true),
++			LoadedAndServed:          boolPtr(true),
++			InputsRetiredFromServing: boolPtr(false),
++		}
++		v, err := ascendCompactAssessEvidence(e)
++		if err == nil || v.Level != ascendCompactEvidenceFailed {
++			t.Fatalf("inputs still serving must fail, got level=%s err=%v", v.Level, err)
++		}
++	})
++
++	t.Run("a pending collection index is a failure", func(t *testing.T) {
++		e := base()
++		e.PendingIndexRows = 12
++		v, err := ascendCompactAssessEvidence(e)
++		if err == nil || v.Level != ascendCompactEvidenceFailed {
++			t.Fatalf("pending rows must fail, got level=%s err=%v", v.Level, err)
++		}
++	})
++
++	t.Run("inputs not indexed before the merge is a failure", func(t *testing.T) {
++		e := base()
++		e.InputsIndexed = false
++		if _, err := ascendCompactAssessEvidence(e); err == nil {
++			t.Fatal("an unindexed input snapshot must not be attributed to the compaction")
++		}
++	})
++
++	t.Run("a stale input snapshot is rejected by the segment assessment", func(t *testing.T) {
++		// Modelling an automatic merge that already replaced the small segments:
++		// judging against the original snapshot reports the target as one new
++		// segment carrying the wrong rows (the small segments are gone), so the
++		// request cannot claim the merge.
++		e := base()
++		e.SegmentsAfter = map[int64]int64{201: 100000, 202: 0}
++		if _, err := ascendCompactAssessEvidence(e); err == nil {
++			t.Fatal("two new segments must not pass as one merged target")
++		}
++
++		// With the snapshot re-read after the automatic merge, the judgement is
++		// about what this request actually produced.
++		e = base()
++		e.InputsBefore = map[int64]int64{201: 100000}
++		e.SegmentsAfter = map[int64]int64{201: 100000, 203: 100000}
++		e.TargetRows = 100000
++		if _, err := ascendCompactAssessEvidence(e); err == nil {
++			t.Fatal("a second merged segment must not pass either")
++		}
++	})
++}
++
++// ---------------------------------------------------------------------------
++// The Hamming fixture.
++//
++// These cases prove the properties the merge acceptance rests on, on a machine
++// with no Milvus and no NPU: the vectors are distinct, the query codes are not
++// stored rows, the distances are positive and take several levels, and every
++// quantity on the distance path is an exact binary16 value - so a difference
++// between the device and the float64 reference is a defect, not a precision
++// question. They do not run the merge; that is the collection-level test.
++// ---------------------------------------------------------------------------
++
++func TestAscendCompactHammingFixtureProperties(t *testing.T) {
++	const rows = ascendCompactDefaultRows
++	const dim = ascendCompactDefaultDim
++
++	audit := ascendCompactAuditHammingData(rows, dim)
++	t.Logf("ASCEND_COMPACT_HAMMING_AUDIT rows=%d dim=%d distinct_codes=%d duplicate_codes=%d components_off_grid=%d norm_mismatch=%d levels=%d",
++		audit.Rows, audit.Dim, audit.DistinctCodes, audit.DuplicateCodes,
++		audit.ComponentsOffGrid, audit.NormMismatch, audit.DistinctLevels)
++
++	if audit.Rows != rows || audit.Dim != dim {
++		t.Fatalf("audit covered %d rows x %d dims, want %d x %d", audit.Rows, audit.Dim, rows, dim)
++	}
++	if audit.DuplicateCodes != 0 || audit.DistinctCodes != rows {
++		t.Fatalf("%d distinct codes over %d rows (%d duplicates): the fixture must be unique",
++			audit.DistinctCodes, rows, audit.DuplicateCodes)
++	}
++	if audit.ComponentsOffGrid != 0 {
++		t.Fatalf("%d component(s) are not exact in binary16", audit.ComponentsOffGrid)
++	}
++	if audit.NormMismatch != 0 {
++		t.Fatalf("%d row(s) do not have squared norm %d", audit.NormMismatch, dim)
++	}
++	// 18 Hamming values are possible (0..17); a fixture that produced only one or
++	// two would not test ordering or ties at all.
++	if audit.DistinctLevels < 10 {
++		t.Fatalf("only %d distance level(s) are reachable: too few to test ordering",
++			audit.DistinctLevels)
++	}
++}
++
++func TestAscendCompactHammingQueriesAreOutsideTheLibrary(t *testing.T) {
++	const rows = ascendCompactDefaultRows
++	const dim = ascendCompactDefaultDim
++
++	codes := ascendCompactFixtureQueryCodes(rows)
++	if len(codes) < 2 {
++		t.Fatalf("want at least two query codes, got %d", len(codes))
++	}
++	for _, c := range codes {
++		if c < rows {
++			t.Fatalf("query code %d is inside the stored range [0,%d): a query equal to a "+
++				"stored row answers itself", c, rows)
++		}
++		if c < 0 || c >= 1<<ascendCompactHammingBits {
++			t.Fatalf("query code %d does not fit in %d bits", c, ascendCompactHammingBits)
++		}
++	}
++	// The second code is the largest the encoding can carry, so the fixture is
++	// exercised at the end of its range as well.
++	if codes[1] != 1<<ascendCompactHammingBits-1 {
++		t.Fatalf("second query code is %d, want %d", codes[1], 1<<ascendCompactHammingBits-1)
++	}
++	// And the vectors really differ from the stored ones: encoded differently
++	// everywhere, and at a positive distance from a sample of them.
++	q := ascendCompactHammingVector(codes[0], dim)
++	for i := 0; i < rows; i++ {
++		if ascendCompactHammingDistance(codes[0], i) == 0 {
++			t.Fatalf("query code %d has the same encoding as stored row %d", codes[0], i)
++		}
++	}
++	sampled := 0
++	for _, r := range []int{0, 1, rows / 2, rows - 1} {
++		row := ascendCompactHammingVector(r, dim)
++		exact := ascendCompactExactNeighbours([][]float32{row}, q)[0].Distance
++		if exact <= 0 {
++			t.Fatalf("query code %d is at distance %v from stored row %d", codes[0], exact, r)
++		}
++		sampled++
++	}
++	t.Logf("ASCEND_COMPACT_HAMMING_QUERIES codes=%v outside rows=%d sampled_rows=%d min_distance_positive=1",
++		codes, rows, sampled)
++}
++
++func TestAscendCompactHammingReferenceIsExactAndLeveled(t *testing.T) {
++	// A smaller set for the reference computation, which holds every row in
++	// memory; the properties are structural and do not depend on the row count.
++	const rows = 4097
++	const dim = ascendCompactDefaultDim
++
++	vectors := ascendCompactFixtureVectors(ascendCompactFixtureHamming, rows, dim)
++	stored := make([][]float32, len(vectors))
++	for i, v := range vectors {
++		stored[i] = ascendCompactRoundFP16(v)
++	}
++	code := ascendCompactFixtureQueryCodes(rows)[0]
++	query := ascendCompactRoundFP16(ascendCompactHammingVector(code, dim))
++
++	reference := ascendCompactExactNeighbours(stored, query)
++	if len(reference) != rows {
++		t.Fatalf("reference has %d entries, want %d", len(reference), rows)
++	}
++
++	levels := make(map[float64]int)
++	mismatched := 0
++	for _, n := range reference {
++		// The independent float64 sum over the stored vectors must equal the
++		// closed form, and both must be on the binary16 grid.
++		want := float64(ascendCompactHammingStep * ascendCompactHammingDistance(code, int(n.ID)))
++		if math.Abs(n.Distance-want) > 0 {
++			mismatched++
++		}
++		if ascendCompactFloat16ToFloat32(ascendCompactFloat32ToFloat16(float32(n.Distance))) != float32(n.Distance) {
++			t.Fatalf("distance %v is not exact in binary16", n.Distance)
++		}
++		levels[n.Distance]++
++	}
++	if mismatched != 0 {
++		t.Fatalf("%d reference distance(s) differ from %d * Hamming distance",
++			mismatched, ascendCompactHammingStep)
++	}
++	if reference[0].Distance <= 0 {
++		t.Fatalf("the nearest neighbour has distance %v: the fixture must produce positive distances",
++			reference[0].Distance)
++	}
++	if len(levels) < 10 {
++		t.Fatalf("only %d distance level(s) present", len(levels))
++	}
++	tied := false
++	for _, n := range levels {
++		if n > 1 {
++			tied = true
++			break
++		}
++	}
++	if !tied {
++		t.Fatalf("no distance level has more than one row: the tie rules would go untested")
++	}
++	t.Logf("ASCEND_COMPACT_HAMMING_REFERENCE rows=%d nearest=%v farthest=%v levels=%d",
++		rows, reference[0].Distance, reference[len(reference)-1].Distance, len(levels))
++}
+diff --git a/tests/go_client/ascend/perf_test/ascend_flat_compaction_rebuild_test.go b/tests/go_client/ascend/perf_test/ascend_flat_compaction_rebuild_test.go
+new file mode 100644
+index 0000000000..3c50d9aef2
+--- /dev/null
++++ b/tests/go_client/ascend/perf_test/ascend_flat_compaction_rebuild_test.go
+@@ -0,0 +1,1551 @@
++package main
++
++// Targeted merged-segment rebuild verification for ASCEND_FLAT (R5).
++//
++// Why this exists: the incident happened when Milvus compacted several small,
++// successfully indexed segments into one 100000-row 768-dim L2 segment and the
++// background index build of that new segment hit an ACL error that aborted the
++// service. A quick/full run that only exercises freshly inserted small segments
++// does not reach that path, and "the collection is queryable" does not prove the
++// merged segment was ever indexed.
++//
++// What this test requires before it can pass:
++//  1. at least ASCEND_COMPACT_MIN_SEGMENTS flushed segments exist before the
++//     compaction, and the collection index reports every row indexed, so the
++//     inputs really are indexed small segments rather than one growing segment;
++//  2. compaction consumes those segments and produces exactly ONE new segment
++//     carrying exactly the target row count. Two 50000-row segments do not
++//     satisfy this: the scenario is a single 100000-row segment;
++//  3. none of the pre-compaction segments is still present afterwards;
++//  4. the index on the collection reports Finished with IndexedRows ==
++//     TotalRows == the merged row count, which is the state the incident never
++//     reached;
++//  5. queries after that state return the top-k neighbours computed
++//     independently on the host in float64 over the fp16-stored values: each
++//     returned id must be paired with its own reference distance, every
++//     strictly closer neighbour must be present, and the order must be
++//     non-decreasing. When the boundary is unambiguous the ids must match
++//     exactly; a genuinely equidistant neighbour may swap. Distances must be
++//     finite (no NaN, no Inf); no recall or distance threshold is lowered;
++//  6. a filtered query still returns the expected rows.
++//
++// What it does NOT prove: that no device error occurred (check the service log
++// and plog of the same run), nor merged-segment behaviour for other metrics or
++// dimensions. It creates and drops only its own test collections.
++//
++// Run (on the machine that serves the test Milvus):
++//   cd <milvus-tree>/tests/go_client
++//   MILVUS_ADDR=127.0.0.1:19530 MILVUS_ASCEND_ST=1 \
++//   go test ./ascend/perf_test/ -run TestAscendFlatCompactionRebuild -v -count=1 -timeout 12h
++//
++// Environment:
++//   MILVUS_ASCEND_ST              must be 1 (same gate as the perf test)
++//   ASCEND_COMPACT_DIM            vector dimension (default 768)
++//   ASCEND_COMPACT_ROWS           total rows inserted (default 100000)
++//   ASCEND_COMPACT_SEGMENTS       insert+flush batches, i.e. expected sealed
++//                                 segments before compaction (default 4)
++//   ASCEND_COMPACT_MIN_SEGMENTS   required sealed segments before compaction
++//                                 (default 4); fewer fails the test
++//   ASCEND_COMPACT_REPEAT         independent repetitions (default 2)
++//   ASCEND_COMPACT_TOP_K          top-k compared against the host reference
++//                                 (default 10)
++//   ASCEND_COMPACT_DIST_TOL       absolute distance tolerance for the reference
++//                                 comparison (default 1e-3)
++//   ASCEND_COMPACT_TIMEOUT        overall per-repetition timeout, Go duration
++//                                 (default 4h)
++//   ASCEND_COMPACT_INDEX_TIMEOUT  index-ready wait per step, Go duration
++//                                 (default 30m)
++//   ASCEND_COMPACT_POLL           poll interval, Go duration (default 5s)
++
++import (
++	"context"
++	"fmt"
++	"math"
++	"os"
++	"sort"
++	"strconv"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/milvus-io/milvus-proto/go-api/v2/commonpb"
++	"github.com/milvus-io/milvus/client/v2/column"
++	"github.com/milvus-io/milvus/client/v2/entity"
++	"github.com/milvus-io/milvus/client/v2/index"
++	"github.com/milvus-io/milvus/client/v2/milvusclient"
++)
++
++// ascendCompactInsertChunkRows bounds one insert RPC. 8192 rows of 768 float32
++// values is a 25 MB message, comfortably inside the server's receive limit,
++// while the flush still seals the whole batch into one segment.
++const ascendCompactInsertChunkRows = 8192
++
++const (
++	ascendCompactIDField = "id"
++	ascendCompactVector  = "embedding"
++
++	ascendCompactDefaultDim          = 768
++	ascendCompactDefaultRows         = 100000
++	ascendCompactDefaultSegments     = 4
++	ascendCompactDefaultMinSegments  = 4
++	ascendCompactDefaultRepeat       = 2
++	ascendCompactDefaultTopK         = 10
++	ascendCompactDefaultDistTol      = 1e-3
++	ascendCompactDefaultTimeout      = 4 * time.Hour
++	ascendCompactDefaultIndexTimeout = 30 * time.Minute
++	ascendCompactDefaultPoll         = 5 * time.Second
++)
++
++// ---------------------------------------------------------------------------
++// Pure judgement helpers.
++//
++// These are the decisions the test makes about what it observed. They are kept
++// free of any client so the same code can be exercised by the table-driven
++// logic tests in ascend_flat_compaction_logic_test.go; the real test below calls
++// them rather than repeating their logic.
++// ---------------------------------------------------------------------------
++
++// ascendCompactSegmentVerdict is what the segment assessment accepted.
++type ascendCompactSegmentVerdict struct {
++	TargetSegmentID  int64
++	TargetRows       int64
++	NewSegments      int
++	RetiredSegments  int
++	SurvivingInputs  int
++	MissingInputs    int
++	TotalRowsInAfter int64
++}
++
++// ascendCompactAssessSegments decides whether the post-compaction persistent
++// segment set is the merged scenario: exactly one new segment whose row count is
++// the target, and none of the pre-compaction segments left.
++//
++// It fails when there are no new segments, when the new rows are split across
++// several segments (two 50000-row segments must not pass as one 100000-row
++// segment), when the single new segment does not carry the target row count, or
++// when any pre-compaction segment is still present. The error text lists the
++// actual segment IDs and row counts so a timeout report is actionable.
++func ascendCompactAssessSegments(
++	before map[int64]int64,
++	after map[int64]int64,
++	targetRows int64,
++) (ascendCompactSegmentVerdict, error) {
++	var v ascendCompactSegmentVerdict
++
++	newIDs := make([]int64, 0, len(after))
++	for id, rows := range after {
++		if _, ok := before[id]; ok {
++			continue
++		}
++		newIDs = append(newIDs, id)
++		v.TotalRowsInAfter += rows
++	}
++	for id, rows := range before {
++		if _, ok := after[id]; ok {
++			v.SurvivingInputs++
++			_ = id
++			_ = rows
++		} else {
++			v.RetiredSegments++
++		}
++	}
++	sort.Slice(newIDs, func(a, b int) bool { return newIDs[a] < newIDs[b] })
++	v.NewSegments = len(newIDs)
++
++	describe := func() string {
++		ids := make([]string, 0, len(after))
++		for id, rows := range after {
++			ids = append(ids, fmt.Sprintf("%d(%d rows)", id, rows))
++		}
++		sort.Strings(ids)
++		return fmt.Sprintf("segments after compaction: %s; new=%d retired=%d surviving_inputs=%d total_new_rows=%d target=%d",
++			strings.Join(ids, ", "), v.NewSegments, v.RetiredSegments, v.SurvivingInputs, v.TotalRowsInAfter, targetRows)
++	}
++
++	if v.NewSegments == 0 {
++		return v, fmt.Errorf("compaction produced no new segment; %s", describe())
++	}
++	if v.NewSegments > 1 {
++		return v, fmt.Errorf("compaction produced %d new segments instead of one merged segment; %s",
++			v.NewSegments, describe())
++	}
++	v.TargetSegmentID = newIDs[0]
++	v.TargetRows = after[v.TargetSegmentID]
++	// Report a surviving input first: it is the more fundamental failure and it
++	// explains a merged segment that carries fewer rows than the target.
++	if v.SurvivingInputs != 0 {
++		return v, fmt.Errorf("compaction did not retire %d pre-compaction segment(s); %s",
++			v.SurvivingInputs, describe())
++	}
++	if v.TargetRows != targetRows {
++		return v, fmt.Errorf("the merged segment %d carries %d rows, want exactly %d; %s",
++			v.TargetSegmentID, v.TargetRows, targetRows, describe())
++	}
++	return v, nil
++}
++
++// ascendCompactNeighbour is one reference neighbour: an id and its exact
++// squared L2 distance computed on the host.
++type ascendCompactNeighbour struct {
++	ID       int64
++	Distance float64
++}
++
++// ascendCompactMatch is the outcome of comparing device results with the
++// reference.
++type ascendCompactMatch struct {
++	Slots           int
++	DistanceMatches int
++	IDMatches       int
++	BoundaryTies    int
++	// Exact means the returned sequence equals the reference order position by
++	// position. A legitimate swap of two equidistant neighbours makes this
++	// false while SameSet stays true.
++	Exact bool
++	// SameSet means the returned ids are exactly the top-k reference ids. It is
++	// required whenever the boundary is unambiguous; with a tie at the boundary
++	// the returned id may legitimately be a different but equally distant one.
++	SameSet bool
++}
++
++// ascendCompactCompareTopK compares the returned neighbours with the reference.
++//
++// The reference is the full ordered neighbour list from
++// ascendCompactExactNeighbours, so the comparator can find the k-th distance (the
++// boundary) and every neighbour tied with it.
++//
++// What it requires:
++//   - k positive, tolerance positive and finite, reference and result finite;
++//   - exactly k slots, all IDs distinct, every returned ID present in the
++//     reference, and each slot's distance equal to that ID's own reference
++//     distance within tolerance (a distance multiset that matches while the
++//     pairings are wrong is not accepted);
++//   - every neighbour whose reference distance is strictly below the k-th
++//     distance (by more than tolerance) must be returned: k boundary neighbours
++//     may not stand in for a strictly closer one;
++//   - distances non-decreasing within tolerance;
++//   - when the k-th distance is separated from the (k+1)-th by more than
++//     tolerance, the returned ids must be exactly the top-k ids (order aside,
++//     since equidistant neighbours may swap);
++//   - `Exact` is reported only when the sequence matches position by position;
++//     equidistant neighbours may legitimately swap, so a swap makes it false and
++//     `SameSet` stays true.
++func ascendCompactCompareTopK(
++	reference []ascendCompactNeighbour,
++	gotIDs []int64,
++	gotDistances []float32,
++	k int,
++	tol float64,
++) (ascendCompactMatch, error) {
++	var m ascendCompactMatch
++	if k <= 0 {
++		return m, fmt.Errorf("k must be positive, got %d", k)
++	}
++	if math.IsNaN(tol) || math.IsInf(tol, 0) || tol <= 0 {
++		return m, fmt.Errorf("tolerance must be positive and finite, got %v", tol)
++	}
++	if len(reference) < k {
++		return m, fmt.Errorf("reference has %d neighbour(s), need at least %d", len(reference), k)
++	}
++	if len(gotIDs) != len(gotDistances) {
++		return m, fmt.Errorf("device returned %d id(s) and %d distance(s)", len(gotIDs), len(gotDistances))
++	}
++	if len(gotIDs) < k {
++		return m, fmt.Errorf("device returned %d neighbour(s), need %d", len(gotIDs), k)
++	}
++	for i, r := range reference {
++		if math.IsNaN(r.Distance) || math.IsInf(r.Distance, 0) {
++			return m, fmt.Errorf("reference distance at rank %d is not finite: %v", i, r.Distance)
++		}
++		if i > 0 && r.Distance < reference[i-1].Distance {
++			return m, fmt.Errorf("reference is not ordered at rank %d: %v then %v",
++				i, reference[i-1].Distance, r.Distance)
++		}
++	}
++
++	top := reference[:k]
++	boundary := top[k-1].Distance
++	referenceDistance := make(map[int64]float64, len(reference))
++	for _, r := range reference {
++		if _, dup := referenceDistance[r.ID]; dup {
++			return m, fmt.Errorf("reference contains id %d twice", r.ID)
++		}
++		referenceDistance[r.ID] = r.Distance
++	}
++	if len(reference) > k && reference[k].Distance-boundary <= tol {
++		m.BoundaryTies = 1
++	}
++
++	// Distinct returned IDs, and every returned slot must pair its id with that
++	// id's own reference distance.
++	seen := make(map[int64]bool, k)
++	for i := 0; i < k; i++ {
++		m.Slots++
++		if seen[gotIDs[i]] {
++			return m, fmt.Errorf("slot %d repeats id %d; duplicates may not fill the result", i, gotIDs[i])
++		}
++		seen[gotIDs[i]] = true
++		d := float64(gotDistances[i])
++		if math.IsNaN(d) || math.IsInf(d, 0) {
++			return m, fmt.Errorf("slot %d has a non-finite distance %v", i, gotDistances[i])
++		}
++		want, known := referenceDistance[gotIDs[i]]
++		if !known {
++			return m, fmt.Errorf("slot %d returned id %d, which is not a stored neighbour", i, gotIDs[i])
++		}
++		if want > boundary+tol {
++			return m, fmt.Errorf("slot %d returned id %d at distance %v, but that id is farther than the k-th nearest (%v)",
++				i, gotIDs[i], want, boundary)
++		}
++		if math.Abs(want-d) > tol {
++			return m, fmt.Errorf("slot %d pairs id %d with distance %v, reference %v (tol %v)",
++				i, gotIDs[i], d, want, tol)
++		}
++		m.DistanceMatches++
++	}
++
++	// Every strictly closer neighbour must be present.
++	for _, r := range reference {
++		if r.Distance < boundary-tol && !seen[r.ID] {
++			return m, fmt.Errorf("id %d at distance %v is strictly closer than the k-th (%v) but was not returned",
++				r.ID, r.Distance, boundary)
++		}
++	}
++
++	// Non-decreasing distances.
++	for i := 1; i < k; i++ {
++		if float64(gotDistances[i])+tol < float64(gotDistances[i-1]) {
++			return m, fmt.Errorf("slot %d has distance %v, which is smaller than slot %d (%v)",
++				i, gotDistances[i], i-1, gotDistances[i-1])
++		}
++	}
++
++	// With an unambiguous boundary the returned ids must be exactly the top-k
++	// ids. Order is not compared here: equidistant neighbours may swap, and the
++	// non-decreasing check above already forbids a wrong order between
++	// neighbours at different distances.
++	topSet := make(map[int64]bool, k)
++	for _, r := range top {
++		topSet[r.ID] = true
++	}
++	m.SameSet = len(seen) == len(topSet)
++	if m.SameSet {
++		for id := range topSet {
++			if !seen[id] {
++				m.SameSet = false
++				break
++			}
++		}
++	}
++	if m.BoundaryTies == 0 && !m.SameSet {
++		for i := 0; i < k; i++ {
++			if !topSet[gotIDs[i]] {
++				return m, fmt.Errorf("unambiguous boundary but slot %d has id %d, which is not among the %d nearest (%v)",
++					i, gotIDs[i], k, top[i].ID)
++			}
++		}
++		return m, fmt.Errorf("unambiguous boundary but the returned ids are not the %d nearest", k)
++	}
++
++	// Exact is a stronger statement: the sequence matches the reference order.
++	m.Exact = true
++	for i := 0; i < k; i++ {
++		if gotIDs[i] != top[i].ID {
++			m.Exact = false
++			break
++		}
++		m.IDMatches++
++	}
++	return m, nil
++}
++
++// ascendCompactParseDurations reads the two timeout environment variables as Go
++// durations and rejects values that are not positive.
++func ascendCompactParseDurations(getenv func(string) string) (time.Duration, time.Duration, error) {
++	parse := func(key string, fallback time.Duration) (time.Duration, error) {
++		raw := strings.TrimSpace(getenv(key))
++		if raw == "" {
++			return fallback, nil
++		}
++		d, err := time.ParseDuration(raw)
++		if err != nil {
++			return 0, fmt.Errorf("%s=%q is not a Go duration (for example 4h, 30m): %w", key, raw, err)
++		}
++		if d <= 0 {
++			return 0, fmt.Errorf("%s=%q must be positive", key, raw)
++		}
++		return d, nil
++	}
++	overall, err := parse("ASCEND_COMPACT_TIMEOUT", ascendCompactDefaultTimeout)
++	if err != nil {
++		return 0, 0, err
++	}
++	indexReady, err := parse("ASCEND_COMPACT_INDEX_TIMEOUT", ascendCompactDefaultIndexTimeout)
++	if err != nil {
++		return 0, 0, err
++	}
++	return overall, indexReady, nil
++}
++
++// ascendCompactPositiveInt reads a positive integer, or the fallback.
++func ascendCompactPositiveInt(getenv func(string) string, key string, fallback int) (int, error) {
++	raw := strings.TrimSpace(getenv(key))
++	if raw == "" {
++		return fallback, nil
++	}
++	v, err := strconv.Atoi(raw)
++	if err != nil || v <= 0 {
++		return 0, fmt.Errorf("%s=%q must be a positive integer", key, raw)
++	}
++	return v, nil
++}
++
++// ---------------------------------------------------------------------------
++// Data generation.
++//
++// Requirements this data has to meet, and how it meets them:
++//
++//  * Every component is exactly representable in binary16 as stored, so the
++//    float64 reference describes the vectors the device holds rather than the
++//    input. Components are multiples of 1/1024 or 1/8 in [-2, 2), and binary16
++//    spacing is at most 1/1024 over that range.
++//
++//  * Magnitudes stay small: |component| <= 2 and the noise components are
++//    <= 0.5, so a row's sum of squares is at most 2*4 + 766*0.25 = 199.5. That
++//    matters because the product computes the squared L2 norm in binary16 and
++//    stores it as Half: the largest finite Half is 65504, so an anchor scheme
++//    with large values would overflow the norm to +Inf and turn a real device
++//    failure into a misdiagnosed one. ascendCompactAuditData re-derives the
++//    bound from the data.
++//
++//  * Vectors are unique, and uniquely identifiable without materialising the
++//    whole matrix: components 0 and 1 carry (row mod 4096, (row div 4096) mod
++//    32), which is a unique pair for every row below 4096*32 = 131072. Two
++//    equal vectors would have equal anchors, so distinct anchors prove
++//    distinct vectors for the default 100000 rows; ascendCompactAuditData checks
++//    that for all of them (and the earlier 2048*33 generator repeated row 8 at
++//    row 67592).
++//
++//  * Rows sharing no anchor are far apart, so a query's nearest neighbours are
++//    the rows whose anchors are closest; where distances do tie, the comparator
++//    treats the tie as legitimate instead of demanding one particular order.
++// ---------------------------------------------------------------------------
++
++const (
++	ascendCompactAnchorModulus = 4096
++	ascendCompactAnchorScale   = 1024.0
++	ascendCompactHighModulus   = 32
++	ascendCompactHighScale     = 8.0
++	ascendCompactNoiseModulus  = 17
++	ascendCompactNoiseScale    = 16.0
++	// Rows below this are uniquely identified by their two anchor components.
++	ascendCompactUniqueRows = ascendCompactAnchorModulus * ascendCompactHighModulus
++)
++
++// ascendCompactAnchorParts returns the two components that identify a row.
++// Both are exact in binary16 and unique per row below ascendCompactUniqueRows.
++func ascendCompactAnchorParts(row int) (float32, float32) {
++	low := float32(row%ascendCompactAnchorModulus)/ascendCompactAnchorScale - 2.0
++	high := float32((row/ascendCompactAnchorModulus)%ascendCompactHighModulus)/
++		ascendCompactHighScale - 2.0
++	return low, high
++}
++
++func ascendCompactNoise(row, col int) float32 {
++	v := (row*7 + col*13) % ascendCompactNoiseModulus
++	return float32(v-8) / ascendCompactNoiseScale
++}
++
++// ascendCompactValue builds one component. It is already on the binary16 grid,
++// so it needs no rounding step and the fp16 round-trip is the identity.
++func ascendCompactValue(row, col int) float32 {
++	switch col {
++	case 0:
++		low, _ := ascendCompactAnchorParts(row)
++		return low
++	case 1:
++		_, high := ascendCompactAnchorParts(row)
++		return high
++	default:
++		return ascendCompactNoise(row, col)
++	}
++}
++
++// ascendCompactMaxComponentBound is the largest |component| the generator can
++// produce; ascendCompactAuditData verifies it against the data.
++const ascendCompactMaxComponentBound = 2.0
++
++// ascendCompactDataAudit is what a streaming check of the generator found.
++type ascendCompactDataAudit struct {
++	Rows                int
++	Dim                 int
++	MaxAbsComponent     float32
++	MaxRowNormSquared   float64
++	HalfNormLimit       float64
++	NormOverflowRows    int
++	NonExactComponents  int
++	DuplicateAnchors    int
++	AnchorPairsSeen     int
++	RowsAboveUniqueSize int
++}
++
++// ascendCompactAuditData checks the generator over `rows` without keeping more
++// than one row in memory, which is what makes a full 100000-row check cheap.
++func ascendCompactAuditData(rows, dim int) ascendCompactDataAudit {
++	audit := ascendCompactDataAudit{
++		Rows:          rows,
++		Dim:           dim,
++		HalfNormLimit: 65504.0, // largest finite binary16 value
++	}
++	anchors := make(map[[2]float32]int, rows)
++	for i := 0; i < rows; i++ {
++		var norm float64
++		low, high := ascendCompactAnchorParts(i)
++		key := [2]float32{low, high}
++		if _, seen := anchors[key]; seen {
++			audit.DuplicateAnchors++
++		} else {
++			anchors[key] = i
++			audit.AnchorPairsSeen++
++		}
++		if i >= ascendCompactUniqueRows {
++			audit.RowsAboveUniqueSize++
++		}
++		for j := 0; j < dim; j++ {
++			v := ascendCompactValue(i, j)
++			if abs32 := v; abs32 < 0 {
++				if -abs32 > audit.MaxAbsComponent {
++					audit.MaxAbsComponent = -abs32
++				}
++			} else if abs32 > audit.MaxAbsComponent {
++				audit.MaxAbsComponent = abs32
++			}
++			if ascendCompactFloat16ToFloat32(ascendCompactFloat32ToFloat16(v)) != v {
++				audit.NonExactComponents++
++			}
++			norm += float64(v) * float64(v)
++		}
++		if norm > audit.MaxRowNormSquared {
++			audit.MaxRowNormSquared = norm
++		}
++		if norm > audit.HalfNormLimit {
++			audit.NormOverflowRows++
++		}
++	}
++	return audit
++}
++
++// ascendCompactVectors builds `rows` vectors of `dim` dimensions.
++func ascendCompactVectors(rows, dim int) [][]float32 {
++	vectors := make([][]float32, rows)
++	for i := 0; i < rows; i++ {
++		vec := make([]float32, dim)
++		for j := 0; j < dim; j++ {
++			vec[j] = ascendCompactValue(i, j)
++		}
++		vectors[i] = vec
++	}
++	return vectors
++}
++
++// ascendCompactQueries builds query vectors that are not stored rows.
++func ascendCompactQueries(count, dim int) [][]float32 {
++	queries := make([][]float32, count)
++	for q := 0; q < count; q++ {
++		row := ascendCompactUniqueRows + 5 + q*1013
++		vec := make([]float32, dim)
++		for j := 0; j < dim; j++ {
++			vec[j] = ascendCompactValue(row, j)
++		}
++		queries[q] = vec
++	}
++	return queries
++}
++
++// ---------------------------------------------------------------------------
++// Second dataset: the Hamming fixture.
++//
++// The compaction generator above builds rows whose nearest neighbours differ by
++// 1e-3..3e-2 in squared distance, which is inside the band the product's fp16
++// base norm cannot resolve (see the r7 numeric comparison). That dataset stays,
++// with its failure record, as the precision probe. This one is for the merge
++// lifecycle: every quantity on the distance path is an exact binary16 value, so
++// a mismatch is a defect rather than a precision question, while the data is
++// still non-trivial - 100000 distinct vectors, 18 distance levels and heavy
++// ties.
++//
++//   code c (17 bits) -> component j:
++//       j < 765      +1 if bit (j / 45) of c is set, else -1
++//       765 <= j < 768   +1   (equal in every vector, contributes 0 to any distance)
++//
++//   norm^2    = 765 + 3 = 768                                   exact in binary16
++//   distance  = 45 differing repeats * 4 = 180 * hamming distance, h <= 17
++//   every 180*h for h in [0,17] is an integer multiple of 4 with a 10-bit
++//   significand, so it too is exact in binary16.
++// ---------------------------------------------------------------------------
++
++const (
++	ascendCompactFixtureEnv        = "ASCEND_COMPACT_FIXTURE"
++	ascendCompactFixtureCompaction = "compaction"
++	ascendCompactFixtureHamming    = "hamming"
++
++	ascendCompactHammingBits    = 17
++	ascendCompactHammingRepeats = 45
++	// 45 differing repeats, each contributing (1 - (-1))^2 = 4.
++	ascendCompactHammingStep = 4 * ascendCompactHammingRepeats
++)
++
++// ascendCompactFixture picks the dataset for one run. An unknown value is an
++// error, not a silent fallback: a run that meant to use one fixture and used the
++// other would be reported under the wrong name.
++func ascendCompactFixture() (string, error) {
++	raw := strings.ToLower(strings.TrimSpace(os.Getenv(ascendCompactFixtureEnv)))
++	switch raw {
++	case "", ascendCompactFixtureCompaction:
++		return ascendCompactFixtureCompaction, nil
++	case ascendCompactFixtureHamming:
++		return ascendCompactFixtureHamming, nil
++	}
++	return "", fmt.Errorf("%s=%q is not a known fixture (want %q or %q)",
++		ascendCompactFixtureEnv, raw, ascendCompactFixtureCompaction, ascendCompactFixtureHamming)
++}
++
++// ascendCompactFixtureQueryCodes are the out-of-library codes the Hamming
++// fixture searches with: a query equal to a stored row would answer itself.
++func ascendCompactFixtureQueryCodes(rows int) []int {
++	return []int{rows, 1<<ascendCompactHammingBits - 1}
++}
++
++func ascendCompactFixtureVectors(fixture string, rows, dim int) [][]float32 {
++	if fixture == ascendCompactFixtureHamming {
++		return ascendCompactHammingVectors(rows, dim)
++	}
++	return ascendCompactVectors(rows, dim)
++}
++
++func ascendCompactFixtureQueries(fixture string, rows, count, dim int) [][]float32 {
++	if fixture == ascendCompactFixtureHamming {
++		return ascendCompactHammingQueries(ascendCompactFixtureQueryCodes(rows), dim)
++	}
++	return ascendCompactQueries(count, dim)
++}
++
++func ascendCompactHammingValue(code, bit int) float32 {
++	if (code>>uint(bit))&1 == 1 {
++		return 1
++	}
++	return -1
++}
++
++func ascendCompactHammingVector(code, dim int) []float32 {
++	vec := make([]float32, dim)
++	for j := 0; j < dim; j++ {
++		if j >= ascendCompactHammingBits*ascendCompactHammingRepeats {
++			vec[j] = 1
++			continue
++		}
++		vec[j] = ascendCompactHammingValue(code, j/ascendCompactHammingRepeats)
++	}
++	return vec
++}
++
++func ascendCompactHammingVectors(rows, dim int) [][]float32 {
++	vectors := make([][]float32, rows)
++	for i := 0; i < rows; i++ {
++		vectors[i] = ascendCompactHammingVector(i, dim)
++	}
++	return vectors
++}
++
++// ascendCompactHammingQueries builds queries from codes given explicitly, so a
++// caller cannot accidentally search with a stored row's code.
++func ascendCompactHammingQueries(codes []int, dim int) [][]float32 {
++	queries := make([][]float32, len(codes))
++	for i, c := range codes {
++		queries[i] = ascendCompactHammingVector(c, dim)
++	}
++	return queries
++}
++
++func ascendCompactHammingDistance(a, b int) int {
++	distance := 0
++	for bit := 0; bit < ascendCompactHammingBits; bit++ {
++		if ascendCompactHammingValue(a, bit) != ascendCompactHammingValue(b, bit) {
++			distance++
++		}
++	}
++	return distance
++}
++
++// ascendCompactAuditHammingData checks the fixture's defining properties over
++// `rows` without keeping more than one row in memory. Every property it reports
++// is one the acceptance argument depends on, so a change to the generator cannot
++// leave the argument standing on nothing.
++type ascendCompactHammingAudit struct {
++	Rows              int
++	Dim               int
++	DistinctCodes     int
++	DuplicateCodes    int
++	ComponentsOffGrid int
++	NormMismatch      int
++	DistinctLevels    int
++	FirstQueryLevels  int
++}
++
++func ascendCompactAuditHammingData(rows, dim int) ascendCompactHammingAudit {
++	audit := ascendCompactHammingAudit{Rows: rows, Dim: dim}
++	seenCodes := make(map[int]bool, rows)
++	for i := 0; i < rows; i++ {
++		if seenCodes[i] {
++			audit.DuplicateCodes++
++		}
++		seenCodes[i] = true
++		var norm float64
++		for j := 0; j < dim; j++ {
++			// Read the component directly: building the row again per component
++			// would allocate 76.8 million slices for a 100000 x 768 audit.
++			var v float32 = 1
++			if j < ascendCompactHammingBits*ascendCompactHammingRepeats {
++				v = ascendCompactHammingValue(i, j/ascendCompactHammingRepeats)
++			}
++			if ascendCompactFloat16ToFloat32(ascendCompactFloat32ToFloat16(v)) != v {
++				audit.ComponentsOffGrid++
++			}
++			norm += float64(v) * float64(v)
++		}
++		if norm != float64(dim) {
++			audit.NormMismatch++
++		}
++	}
++	audit.DistinctCodes = len(seenCodes)
++
++	// How many distance levels the fixture actually produces for the first query
++	// code, and how many of them are reached by at least one stored row.
++	queryCode := ascendCompactFixtureQueryCodes(rows)[0]
++	levels := make(map[int]bool, ascendCompactHammingBits+1)
++	for i := 0; i < rows; i++ {
++		h := ascendCompactHammingDistance(queryCode, i)
++		if h > ascendCompactHammingBits {
++			continue
++		}
++		levels[h] = true
++	}
++	audit.DistinctLevels = len(levels)
++	audit.FirstQueryLevels = len(levels)
++	return audit
++}
++
++// ascendCompactRoundFP16 rounds a float32 value through binary16. The generator
++// already produces exact values, so this is used to document and verify the
++// storage convention rather than to change the data.
++func ascendCompactRoundFP16(v []float32) []float32 {
++	out := make([]float32, len(v))
++	for i, x := range v {
++		out[i] = ascendCompactFloat16ToFloat32(ascendCompactFloat32ToFloat16(x))
++	}
++	return out
++}
++
++func ascendCompactFloat32ToFloat16(f float32) uint16 {
++	bits := math.Float32bits(f)
++	sign := uint16((bits >> 16) & 0x8000)
++	exp := int32((bits>>23)&0xFF) - 127 + 15
++	frac := bits & 0x7FFFFF
++	if (bits>>23)&0xFF == 0xFF {
++		if frac != 0 {
++			return sign | 0x7E00
++		}
++		return sign | 0x7C00
++	}
++	if exp <= 0 {
++		return sign
++	}
++	if exp >= 0x1F {
++		return sign | 0x7C00
++	}
++	return sign | uint16(exp)<<10 | uint16(frac>>13)
++}
++
++func ascendCompactFloat16ToFloat32(h uint16) float32 {
++	sign := uint32(h&0x8000) << 16
++	exp := uint32(h>>10) & 0x1F
++	frac := uint32(h & 0x3FF)
++	var bits uint32
++	switch {
++	case exp == 0 && frac == 0:
++		bits = sign
++	case exp == 0:
++		f := frac
++		e := int32(-1)
++		for f&0x400 == 0 {
++			f <<= 1
++			e--
++		}
++		f &= 0x3FF
++		bits = sign | uint32(int32(127-15+e+1))<<23 | f<<13
++	case exp == 0x1F:
++		bits = sign | 0x7F800000 | frac<<13
++	default:
++		bits = sign | (exp-15+127)<<23 | frac<<13
++	}
++	return math.Float32frombits(bits)
++}
++
++// ascendCompactExactNeighbours computes ALL stored vectors ordered by their
++// exact squared L2 distance to the query, in float64, over the fp16-stored
++// values.
++//
++// It returns the full order rather than the first k: the comparator needs the
++// k-th distance to find the boundary and every neighbour tied with it, and a
++// truncated list would make a legitimate equidistant neighbour look illegal.
++func ascendCompactExactNeighbours(
++	stored [][]float32,
++	query []float32,
++) []ascendCompactNeighbour {
++	all := make([]ascendCompactNeighbour, len(stored))
++	for i, v := range stored {
++		var sum float64
++		for j := range query {
++			d := float64(query[j]) - float64(v[j])
++			sum += d * d
++		}
++		all[i] = ascendCompactNeighbour{ID: int64(i), Distance: sum}
++	}
++	sort.Slice(all, func(a, b int) bool {
++		if all[a].Distance == all[b].Distance {
++			return all[a].ID < all[b].ID
++		}
++		return all[a].Distance < all[b].Distance
++	})
++	return all
++}
++
++// ---------------------------------------------------------------------------
++// Target-segment evidence.
++//
++// The collection-level index state (DescribeIndex) is only an auxiliary
++// condition: it aggregates every segment, so a Finished collection does not by
++// itself show that the merged segment was built and is being served. This SDK
++// exposes no per-segment index state, so the segment-level facts are inputs to
++// the judgement below rather than something the client can read: when they are
++// unknown the verdict is "pending", never "complete", and the caller must not
++// treat the run as acceptance.
++// ---------------------------------------------------------------------------
++
++// ascendCompactSegmentEvidence carries what is known about the target segment.
++// A nil pointer means "not observable through this client".
++type ascendCompactSegmentEvidence struct {
++	// BuildFinished is the ASCEND_FLAT build of the target segment reaching
++	// Finished (from the same-run service log or a segment-level API).
++	BuildFinished *bool
++	// LoadedAndServed is the target segment being loaded and serving queries.
++	LoadedAndServed *bool
++	// InputsRetiredFromServing is the input segments no longer serving queries.
++	InputsRetiredFromServing *bool
++}
++
++// ascendCompactEvidence is everything the client observed for one repetition.
++type ascendCompactEvidence struct {
++	InputsBefore        map[int64]int64
++	InputsIndexed       bool
++	SegmentsAfter       map[int64]int64
++	TargetRows          int64
++	CompactionID        int64
++	CompactionCompleted bool
++	IndexFinished       bool
++	IndexedRows         int64
++	TotalRows           int64
++	PendingIndexRows    int64
++	Segment             ascendCompactSegmentEvidence
++}
++
++// Evidence levels. Only ascendCompactEvidenceComplete means the merged segment
++// was shown to be built and serving.
++const (
++	ascendCompactEvidenceComplete = "complete"
++	ascendCompactEvidencePending  = "pending-segment-evidence"
++	ascendCompactEvidenceFailed   = "failed"
++)
++
++// ascendCompactEvidenceVerdict is the judgement and what is missing for a
++// complete one.
++type ascendCompactEvidenceVerdict struct {
++	Level           string
++	Segment         ascendCompactSegmentVerdict
++	Missing         []string
++	CollectionReady bool
++}
++
++// ascendCompactAssessEvidence applies the acceptance rules. A "pending" verdict
++// is not a pass: it says the client-side checks hold but the target-segment
++// facts still have to be confirmed from the same run.
++func ascendCompactAssessEvidence(e ascendCompactEvidence) (ascendCompactEvidenceVerdict, error) {
++	var v ascendCompactEvidenceVerdict
++
++	if !e.InputsIndexed {
++		return v, fmt.Errorf("the input segments were not confirmed as indexed before the merge, " +
++			"so a later rebuild cannot be attributed to this compaction")
++	}
++	if !e.CompactionCompleted {
++		return v, fmt.Errorf("compaction %d never reported Completed", e.CompactionID)
++	}
++	seg, err := ascendCompactAssessSegments(e.InputsBefore, e.SegmentsAfter, e.TargetRows)
++	if err != nil {
++		v.Level = ascendCompactEvidenceFailed
++		return v, err
++	}
++	v.Segment = seg
++
++	// Collection-level aggregation: auxiliary, but a failure here is a failure.
++	v.CollectionReady = e.IndexFinished && e.IndexedRows == e.TargetRows &&
++		e.TotalRows == e.TargetRows && e.PendingIndexRows == 0
++	if !v.CollectionReady {
++		v.Level = ascendCompactEvidenceFailed
++		return v, fmt.Errorf(
++			"the collection index is not ready for the merged data: state_finished=%v indexed=%d total=%d pending=%d want %d",
++			e.IndexFinished, e.IndexedRows, e.TotalRows, e.PendingIndexRows, e.TargetRows)
++	}
++
++	// Segment-level evidence decides between complete and pending. A fact that is
++	// known to be FALSE is a failure, not a gap: it says the merged segment is
++	// not being served, which no amount of log reading will fix. Only facts that
++	// are unobservable through this client leave the verdict pending.
++	check := func(name string, known *bool) error {
++		if known == nil {
++			v.Missing = append(v.Missing, name)
++			return nil
++		}
++		if !*known {
++			return fmt.Errorf("target-segment evidence contradicts the client-side result: %s", name)
++		}
++		return nil
++	}
++	for _, item := range []struct {
++		name  string
++		known *bool
++	}{
++		{"target segment build Finished", e.Segment.BuildFinished},
++		{"target segment loaded and serving queries", e.Segment.LoadedAndServed},
++		{"input segments retired from serving", e.Segment.InputsRetiredFromServing},
++	} {
++		if err := check(item.name, item.known); err != nil {
++			v.Level = ascendCompactEvidenceFailed
++			return v, err
++		}
++	}
++
++	if len(v.Missing) > 0 {
++		v.Level = ascendCompactEvidencePending
++		return v, nil
++	}
++	v.Level = ascendCompactEvidenceComplete
++	return v, nil
++}
++
++// ---------------------------------------------------------------------------
++// Client-side steps.
++// ---------------------------------------------------------------------------
++
++func ascendCompactSegmentSet(
++	ctx context.Context,
++	client *milvusclient.Client,
++	collectionName string,
++) (map[int64]int64, error) {
++	segments, err := client.GetPersistentSegmentInfo(
++		ctx, milvusclient.NewGetPersistentSegmentInfoOption(collectionName))
++	if err != nil {
++		return nil, fmt.Errorf("get persistent segment info for %s: %w", collectionName, err)
++	}
++	out := make(map[int64]int64, len(segments))
++	for _, s := range segments {
++		if s == nil {
++			continue
++		}
++		out[s.ID] = s.NumRows
++	}
++	return out, nil
++}
++
++// ascendCompactSameSegments reports whether two snapshots describe the same
++// segments and row counts.
++func ascendCompactSameSegments(a, b map[int64]int64) bool {
++	if len(a) != len(b) {
++		return false
++	}
++	for id, rows := range a {
++		if other, ok := b[id]; !ok || other != rows {
++			return false
++		}
++	}
++	return true
++}
++
++func ascendCompactDescribeSegments(segments map[int64]int64) string {
++	ids := make([]string, 0, len(segments))
++	for id, rows := range segments {
++		ids = append(ids, fmt.Sprintf("%d(%d)", id, rows))
++	}
++	sort.Strings(ids)
++	return "[" + strings.Join(ids, ", ") + "]"
++}
++
++// ascendCompactWaitInitialSegments waits until at least `want` segments exist.
++func ascendCompactWaitInitialSegments(
++	ctx context.Context,
++	client *milvusclient.Client,
++	collectionName string,
++	want int,
++	timeout time.Duration,
++	poll time.Duration,
++) (map[int64]int64, error) {
++	deadline := time.Now().Add(timeout)
++	var last map[int64]int64
++	for {
++		current, err := ascendCompactSegmentSet(ctx, client, collectionName)
++		if err != nil {
++			return nil, err
++		}
++		last = current
++		if err := ascendCompactCheckInitialSegments(current, want); err == nil {
++			return current, nil
++		}
++		if time.Now().After(deadline) {
++			return last, fmt.Errorf(
++				"only %d flushed segment(s) after %s, need at least %d: %s "+
++					"(lower ASCEND_COMPACT_SEGMENTS rows-per-batch or raise ASCEND_COMPACT_SEGMENTS)",
++				len(current), timeout, want, ascendCompactDescribeSegments(last))
++		}
++		select {
++		case <-ctx.Done():
++			return last, ctx.Err()
++		case <-time.After(poll):
++		}
++	}
++}
++
++// ascendCompactCheckInitialSegments decides whether enough sealed segments exist
++// before the compaction. Fewer than required fails: a single growing segment
++// would not exercise a merge at all.
++func ascendCompactCheckInitialSegments(segments map[int64]int64, want int) error {
++	if len(segments) < want {
++		return fmt.Errorf("only %d flushed segment(s), need at least %d: %s",
++			len(segments), want, ascendCompactDescribeSegments(segments))
++	}
++	return nil
++}
++
++// ascendCompactWaitIndexReady waits until the index reports Finished with every
++// row indexed, and reports the observed state on timeout.
++// ascendCompactFlushInterval is the spacing this test leaves between flush
++// attempts on one collection.
++//
++// The shipped configuration sets quotaAndLimits.flushRate.collection.max to
++// 0.1 qps, so the proxy rejects a second flush within ten seconds with
++// "request is rejected by grpc RateLimiter middleware ... rate limit exceeded".
++// The test spaces its own requests instead of asking for the limit to be
++// relaxed: the limit is part of the product configuration under test.
++var ascendCompactFlushInterval = 11 * time.Second
++
++// ascendCompactFlushAttempts bounds the retries so a permanently throttled
++// collection fails the test instead of looping.
++const ascendCompactFlushAttempts = 8
++
++// ascendCompactFlush flushes one collection, waiting out the rate limiter when
++// the request is rejected. Any other error is returned immediately.
++func ascendCompactFlush(t *testing.T, ctx context.Context, client *milvusclient.Client, collectionName string) error {
++	t.Helper()
++	var last error
++	for attempt := 1; attempt <= ascendCompactFlushAttempts; attempt++ {
++		task, err := client.Flush(ctx, milvusclient.NewFlushOption(collectionName))
++		if err == nil {
++			err = task.Await(ctx)
++		}
++		if err == nil {
++			return nil
++		}
++		last = err
++		if !strings.Contains(err.Error(), "rate limit exceeded") {
++			return err
++		}
++		// Logged rather than silent: a retry here is direct evidence that the
++		// service's flush rate limit is active, which is what distinguishes a run
++		// against the shipped configuration from one against a relaxed copy.
++		t.Logf("ASCEND_COMPACT_FLUSH_RETRY attempt=%d of %d collection=%s error=%v",
++			attempt, ascendCompactFlushAttempts, collectionName, err)
++		select {
++		case <-ctx.Done():
++			return fmt.Errorf("cancelled while rate limited: %w", ctx.Err())
++		case <-time.After(ascendCompactFlushInterval):
++		}
++	}
++	return fmt.Errorf("still rate limited after %d attempts: %w", ascendCompactFlushAttempts, last)
++}
++
++func ascendCompactWaitIndexReady(
++	ctx context.Context,
++	describe func(context.Context) (milvusclient.IndexDescription, error),
++	collectionName string,
++	indexName string,
++	wantRows int64,
++	timeout time.Duration,
++	poll time.Duration,
++) error {
++	deadline := time.Now().Add(timeout)
++	var last string
++	for {
++		desc, err := describe(ctx)
++		if err != nil {
++			last = fmt.Sprintf("DescribeIndex error: %v", err)
++		} else {
++			last = fmt.Sprintf("state=%v total_rows=%d indexed_rows=%d pending_rows=%d",
++				desc.State, desc.TotalRows, desc.IndexedRows, desc.PendingIndexRows)
++			// The same condition the final assessment applies, pending rows
++			// included. Waiting only for Finished/IndexedRows/TotalRows allowed
++			// a describe that reported state=Finished total=N indexed=N
++			// pending=N to be accepted as ready, which is the state the
++			// 2000-row run stopped on: the wait passed and the judgement then
++			// failed on the pending rows.
++			if desc.State == index.IndexState(commonpb.IndexState_Finished) &&
++				desc.IndexedRows == wantRows &&
++				desc.TotalRows == wantRows &&
++				desc.PendingIndexRows == 0 {
++				return nil
++			}
++		}
++		if time.Now().After(deadline) {
++			return fmt.Errorf(
++				"index %s on %s did not report Finished with %d indexed rows within %s (last observed: %s)",
++				indexName, collectionName, wantRows, timeout, last)
++		}
++		select {
++		case <-ctx.Done():
++			return ctx.Err()
++		case <-time.After(poll):
++		}
++	}
++}
++
++// ascendCompactSearch runs one search and returns the ids and distances.
++func ascendCompactSearch(
++	ctx context.Context,
++	client *milvusclient.Client,
++	collectionName string,
++	query entity.Vector,
++	topK int,
++) ([]int64, []float32, error) {
++	results, err := client.Search(ctx, milvusclient.NewSearchOption(collectionName, topK, []entity.Vector{query}).
++		WithANNSField(ascendCompactVector).
++		WithOutputFields(ascendCompactIDField))
++	if err != nil {
++		return nil, nil, fmt.Errorf("search %s: %w", collectionName, err)
++	}
++	if len(results) != 1 {
++		return nil, nil, fmt.Errorf("search %s returned %d result set(s), want 1", collectionName, len(results))
++	}
++	ids, err := ascendPerfResultIDs(results[0], topK)
++	if err != nil {
++		return nil, nil, err
++	}
++	if len(results[0].Scores) < topK {
++		return nil, nil, fmt.Errorf("search %s returned %d score(s), want %d", collectionName, len(results[0].Scores), topK)
++	}
++	return ids, results[0].Scores[:topK], nil
++}
++
++// ascendCompactReady returns a fresh process-unique collection name so a rerun
++// never touches an existing resource.
++func ascendCompactCollectionName(dim, round int) string {
++	return fmt.Sprintf("faissnpu_go_npu_ascend_flat_compact_l2_d%d_r%d_%d_%d",
++		dim, round, os.Getpid(), time.Now().UnixNano())
++}
++
++// ---------------------------------------------------------------------------
++
++func TestAscendFlatCompactionRebuild(t *testing.T) {
++	if os.Getenv("MILVUS_ASCEND_ST") != "1" {
++		t.Skip("set MILVUS_ASCEND_ST=1 and MILVUS_ADDR to run the ASCEND_FLAT merged-rebuild test")
++	}
++
++	overallTimeout, indexTimeout, err := ascendCompactParseDurations(os.Getenv)
++	if err != nil {
++		t.Fatalf("%v", err)
++	}
++	poll := ascendCompactDefaultPoll
++	if raw := strings.TrimSpace(os.Getenv("ASCEND_COMPACT_POLL")); raw != "" {
++		poll, err = time.ParseDuration(raw)
++		if err != nil || poll <= 0 {
++			t.Fatalf("ASCEND_COMPACT_POLL=%q must be a positive Go duration", raw)
++		}
++	}
++	dim, err := ascendCompactPositiveInt(os.Getenv, "ASCEND_COMPACT_DIM", ascendCompactDefaultDim)
++	if err != nil {
++		t.Fatalf("%v", err)
++	}
++	rows, err := ascendCompactPositiveInt(os.Getenv, "ASCEND_COMPACT_ROWS", ascendCompactDefaultRows)
++	if err != nil {
++		t.Fatalf("%v", err)
++	}
++	segments, err := ascendCompactPositiveInt(os.Getenv, "ASCEND_COMPACT_SEGMENTS", ascendCompactDefaultSegments)
++	if err != nil {
++		t.Fatalf("%v", err)
++	}
++	minSegments, err := ascendCompactPositiveInt(os.Getenv, "ASCEND_COMPACT_MIN_SEGMENTS", ascendCompactDefaultMinSegments)
++	if err != nil {
++		t.Fatalf("%v", err)
++	}
++	repeat, err := ascendCompactPositiveInt(os.Getenv, "ASCEND_COMPACT_REPEAT", ascendCompactDefaultRepeat)
++	if err != nil {
++		t.Fatalf("%v", err)
++	}
++	topK, err := ascendCompactPositiveInt(os.Getenv, "ASCEND_COMPACT_TOP_K", ascendCompactDefaultTopK)
++	if err != nil {
++		t.Fatalf("%v", err)
++	}
++	if minSegments > segments {
++		t.Fatalf("ASCEND_COMPACT_MIN_SEGMENTS=%d exceeds ASCEND_COMPACT_SEGMENTS=%d",
++			minSegments, segments)
++	}
++	if rows%segments != 0 {
++		t.Fatalf("ASCEND_COMPACT_ROWS=%d must divide evenly by ASCEND_COMPACT_SEGMENTS=%d",
++			rows, segments)
++	}
++	distTol := ascendCompactDefaultDistTol
++	if raw := strings.TrimSpace(os.Getenv("ASCEND_COMPACT_DIST_TOL")); raw != "" {
++		distTol, err = strconv.ParseFloat(raw, 64)
++		if err != nil || distTol <= 0 {
++			t.Fatalf("ASCEND_COMPACT_DIST_TOL=%q must be a positive float", raw)
++		}
++	}
++
++	fixture, err := ascendCompactFixture()
++	if err != nil {
++		t.Fatalf("%v", err)
++	}
++	t.Logf("ASCEND_COMPACT_FIXTURE fixture=%s rows=%d dim=%d", fixture, rows, dim)
++
++	// Reference data, computed once: the device stores fp16, so the reference is
++	// computed over the fp16-rounded values.
++	inputVectors := ascendCompactFixtureVectors(fixture, rows, dim)
++	storedVectors := make([][]float32, len(inputVectors))
++	for i, v := range inputVectors {
++		storedVectors[i] = ascendCompactRoundFP16(v)
++	}
++	ids := ascendPerfIDs(rows)
++	queries := ascendCompactFixtureQueries(fixture, rows, 2, dim)
++	references := make([][]ascendCompactNeighbour, len(queries))
++	for i, q := range queries {
++		references[i] = ascendCompactExactNeighbours(storedVectors, ascendCompactRoundFP16(q))
++	}
++
++	rowsPerSegment := rows / segments
++	for round := 0; round < repeat; round++ {
++		round := round
++		t.Run(fmt.Sprintf("round_%d/dim_%d/rows_%d/segments_%d", round, dim, rows, segments), func(t *testing.T) {
++			ctx, cancel := context.WithTimeout(context.Background(), overallTimeout)
++			defer cancel()
++
++			client, err := milvusclient.New(ctx, &milvusclient.ClientConfig{Address: ascendPerfMilvusAddr()})
++			if err != nil {
++				t.Fatalf("connect Milvus: %v", err)
++			}
++			t.Cleanup(func() {
++				if err := client.Close(context.Background()); err != nil {
++					t.Errorf("close Milvus: %v", err)
++				}
++			})
++
++			collectionName := ascendCompactCollectionName(dim, round)
++			created := false
++			exists, err := client.HasCollection(ctx, milvusclient.NewHasCollectionOption(collectionName))
++			if err != nil {
++				t.Fatalf("HasCollection %s: %v", collectionName, err)
++			}
++			if exists {
++				// Never drop a collection this run did not create.
++				t.Fatalf("collection %s already exists; refusing to touch it (choose another name or clean it up manually)",
++					collectionName)
++			}
++			t.Cleanup(func() {
++				if !created {
++					return
++				}
++				// ASCEND_COMPACT_KEEP_COLLECTION=1 keeps the merged collection and
++				// its storage in place so a later service restart can be checked
++				// against it. The collection name is printed either way, so the
++				// restart check can be pointed at it.
++				if strings.TrimSpace(os.Getenv("ASCEND_COMPACT_KEEP_COLLECTION")) == "1" {
++					t.Logf("ASCEND_COMPACT_KEPT collection=%s merged_rows=%d kept_by_env=1",
++						collectionName, rows)
++					return
++				}
++				ascendPerfCleanupCollection(client, collectionName, t)
++			})
++
++			schema := &entity.Schema{
++				CollectionName: collectionName,
++				Description:    "ASCEND_FLAT merged-segment rebuild verification",
++				AutoID:         false,
++				Fields: []*entity.Field{
++					{
++						Name:       ascendCompactIDField,
++						DataType:   entity.FieldTypeInt64,
++						PrimaryKey: true,
++						AutoID:     false,
++					},
++					{
++						Name:     ascendCompactVector,
++						DataType: entity.FieldTypeFloatVector,
++						TypeParams: map[string]string{
++							entity.TypeParamDim: strconv.Itoa(dim),
++						},
++					},
++				},
++			}
++			if err := client.CreateCollection(ctx, milvusclient.NewCreateCollectionOption(collectionName, schema).WithShardNum(1)); err != nil {
++				t.Fatalf("create collection %s: %v", collectionName, err)
++			}
++			created = true
++
++			// One insert followed by one flush per batch, so several sealed
++			// segments exist before the compaction instead of one growing one.
++			for start := 0; start < rows; start += rowsPerSegment {
++				end := start + rowsPerSegment
++				if end > rows {
++					end = rows
++				}
++				// One segment per batch, but the batch is sent in chunks: a
++				// single insert of 25000 x 768 float32 rows is a 76.8 MB gRPC
++				// message and the server refuses anything over its 64 MiB
++				// receive limit. Chunking keeps the segmentation exactly as
++				// specified (4 inserts then 4 flushes, 25000 rows per sealed
++				// segment) without touching the service configuration.
++				for chunkStart := start; chunkStart < end; chunkStart += ascendCompactInsertChunkRows {
++					chunkEnd := chunkStart + ascendCompactInsertChunkRows
++					if chunkEnd > end {
++						chunkEnd = end
++					}
++					insertOpt := milvusclient.NewColumnBasedInsertOption(
++						collectionName,
++						column.NewColumnInt64(ascendCompactIDField, ids[chunkStart:chunkEnd]),
++						column.NewColumnFloatVector(ascendCompactVector, dim, inputVectors[chunkStart:chunkEnd]),
++					)
++					if _, err := client.Insert(ctx, insertOpt); err != nil {
++						t.Fatalf("insert rows [%d,%d) into %s: %v", chunkStart, chunkEnd, collectionName, err)
++					}
++				}
++				if err := ascendCompactFlush(t, ctx, client, collectionName); err != nil {
++					t.Fatalf("flush %s at row %d: %v", collectionName, end, err)
++				}
++			}
++
++			before, err := ascendCompactWaitInitialSegments(
++				ctx, client, collectionName, minSegments, indexTimeout, poll)
++			if err != nil {
++				t.Fatalf("%v", err)
++			}
++			t.Logf("ASCEND_COMPACT_BEFORE collection=%s segments=%s", collectionName, ascendCompactDescribeSegments(before))
++
++			indexName := ascendPerfIndexName(collectionName)
++			idx := index.NewIndexAscendFlat(entity.L2)
++			indexTask, err := client.CreateIndex(ctx, milvusclient.NewCreateIndexOption(collectionName, ascendCompactVector, idx).WithIndexName(indexName))
++			if err != nil {
++				t.Fatalf("create ASCEND_FLAT L2 index on %s: %v", collectionName, err)
++			}
++			if err := indexTask.Await(ctx); err != nil {
++				t.Fatalf("await index creation on %s: %v", collectionName, err)
++			}
++			describe := func(rpcCtx context.Context) (milvusclient.IndexDescription, error) {
++				return client.DescribeIndex(rpcCtx, milvusclient.NewDescribeIndexOption(collectionName, indexName))
++			}
++			// Every pre-compaction segment must be indexed before the merge, which
++			// is the shape of the incident: the small segments built fine and the
++			// merged one did not.
++			if err := ascendCompactWaitIndexReady(ctx, describe, collectionName, indexName, int64(rows), indexTimeout, poll); err != nil {
++				t.Fatalf("%v", err)
++			}
++			loadTask, err := client.LoadCollection(ctx, milvusclient.NewLoadCollectionOption(collectionName))
++			if err != nil {
++				t.Fatalf("load %s: %v", collectionName, err)
++			}
++			if err := loadTask.Await(ctx); err != nil {
++				t.Fatalf("await load %s: %v", collectionName, err)
++			}
++
++			for i, q := range queries {
++				gotIDs, gotDistances, err := ascendCompactSearch(ctx, client, collectionName, entity.FloatVector(q), topK)
++				if err != nil {
++					t.Fatalf("pre-compaction %v", err)
++				}
++				match, err := ascendCompactCompareTopK(references[i], gotIDs, gotDistances, topK, distTol)
++				if err != nil {
++					t.Fatalf("pre-compaction query %d: %v", i, err)
++				}
++				t.Logf("ASCEND_COMPACT_PRE_MATCH query=%d slots=%d distance_matches=%d id_matches=%d exact=%v",
++					i, match.Slots, match.DistanceMatches, match.IDMatches, match.Exact)
++			}
++
++			// Re-verify the input snapshot immediately before the request: the
++			// earlier snapshot was taken before the index finished, and an
++			// automatic merge may have replaced those segments since. Using the
++			// stale one would attribute someone else's merge to this request.
++			beforeNow, err := ascendCompactSegmentSet(ctx, client, collectionName)
++			if err != nil {
++				t.Fatalf("%v", err)
++			}
++			if err := ascendCompactWaitIndexReady(ctx, describe, collectionName, indexName, int64(rows), indexTimeout, poll); err != nil {
++				t.Fatalf("inputs not indexed before compaction: %v", err)
++			}
++			if !ascendCompactSameSegments(before, beforeNow) {
++				t.Logf("ASCEND_COMPACT_INPUTS_CHANGED collection=%s before=%s now=%s",
++					collectionName, ascendCompactDescribeSegments(before),
++					ascendCompactDescribeSegments(beforeNow))
++			}
++			before = beforeNow
++
++			compactionID, err := client.Compact(ctx, milvusclient.NewCompactOption(collectionName))
++			if err != nil {
++				t.Fatalf("compact %s: %v", collectionName, err)
++			}
++			t.Logf("ASCEND_COMPACT_TRIGGER collection=%s compaction_id=%d segments_before=%s",
++				collectionName, compactionID, ascendCompactDescribeSegments(before))
++
++			compactionDeadline := time.Now().Add(indexTimeout)
++			for {
++				state, err := client.GetCompactionState(ctx, milvusclient.NewGetCompactionStateOption(compactionID))
++				if err != nil {
++					t.Fatalf("compaction state for %s: %v", collectionName, err)
++				}
++				if state == entity.CompactionStateCompleted {
++					break
++				}
++				if time.Now().After(compactionDeadline) {
++					t.Fatalf("compaction %d on %s did not complete within %s, last state %v",
++						compactionID, collectionName, indexTimeout, state)
++				}
++				select {
++				case <-ctx.Done():
++					t.Fatalf("compaction %d on %s: %v", compactionID, collectionName, ctx.Err())
++				case <-time.After(poll):
++				}
++			}
++
++			var verdict ascendCompactSegmentVerdict
++			segmentDeadline := time.Now().Add(indexTimeout)
++			var lastAssessment error
++			var after map[int64]int64
++			for {
++				var err error
++				after, err = ascendCompactSegmentSet(ctx, client, collectionName)
++				if err == nil {
++					verdict, lastAssessment = ascendCompactAssessSegments(before, after, int64(rows))
++					if lastAssessment == nil {
++						break
++					}
++				} else {
++					lastAssessment = err
++				}
++				if time.Now().After(segmentDeadline) {
++					t.Fatalf("merged segment not observed within %s on %s: %v",
++						indexTimeout, collectionName, lastAssessment)
++				}
++				select {
++				case <-ctx.Done():
++					t.Fatalf("waiting for the merged segment on %s: %v", collectionName, ctx.Err())
++				case <-time.After(poll):
++				}
++			}
++			t.Logf("ASCEND_COMPACT_MERGED collection=%s target_segment=%d target_rows=%d new_segments=%d retired_inputs=%d",
++				collectionName, verdict.TargetSegmentID, verdict.TargetRows, verdict.NewSegments, verdict.RetiredSegments)
++
++			// The state the incident never reached: the index on the merged data
++			// must report Finished with every row indexed. This is the
++			// collection-level condition only; the target-segment evidence is
++			// judged below.
++			if err := ascendCompactWaitIndexReady(ctx, describe, collectionName, indexName, verdict.TargetRows, indexTimeout, poll); err != nil {
++				t.Fatalf("%v", err)
++			}
++			desc, err := describe(ctx)
++			if err != nil {
++				t.Fatalf("DescribeIndex after the merge on %s: %v", collectionName, err)
++			}
++			// Printed rather than only asserted: the wait predicate is
++			// PendingIndexRows == 0, but a passing wait is not a record of the
++			// value, and the segment-level argument needs the number.
++			t.Logf("ASCEND_COMPACT_POST_INDEX collection=%s index=%s state=%v indexed_rows=%d total_rows=%d pending_rows=%d",
++				collectionName, indexName, desc.State, desc.IndexedRows, desc.TotalRows, desc.PendingIndexRows)
++			evidence := ascendCompactEvidence{
++				InputsBefore:        before,
++				InputsIndexed:       true,
++				SegmentsAfter:       after,
++				TargetRows:          int64(rows),
++				CompactionID:        compactionID,
++				CompactionCompleted: true,
++				IndexFinished:       desc.State == index.IndexState(commonpb.IndexState_Finished),
++				IndexedRows:         desc.IndexedRows,
++				TotalRows:           desc.TotalRows,
++				PendingIndexRows:    desc.PendingIndexRows,
++			}
++			verdictEvidence, err := ascendCompactAssessEvidence(evidence)
++			if err != nil {
++				t.Fatalf("target-segment evidence for %s: %v", collectionName, err)
++			}
++			t.Logf("ASCEND_COMPACT_EVIDENCE collection=%s level=%s missing=%v target_segment=%d",
++				collectionName, verdictEvidence.Level, verdictEvidence.Missing,
++				verdictEvidence.Segment.TargetSegmentID)
++			if verdictEvidence.Level == ascendCompactEvidencePending {
++				// The client cannot see per-segment index state through this SDK.
++				// Report it as pending and require the same-run service log; the
++				// run is not acceptance.
++				allowPending := strings.TrimSpace(os.Getenv("ASCEND_COMPACT_ALLOW_PENDING_SEGMENT_EVIDENCE")) == "1"
++				msg := fmt.Sprintf(
++					"client-side checks passed but the target-segment evidence is pending: %v. "+
++						"Confirm from the same run: the ASCEND_FLAT build for target segment %d reaching "+
++						"Finished, that segment serving queries, and the input segments retired "+
++						"(see the runbook in tests/go_client/ascend/perf_test/tools/README.md). "+
++						"Set ASCEND_COMPACT_ALLOW_PENDING_SEGMENT_EVIDENCE=1 only "+
++						"to record a client-side run whose service log you have verified separately.",
++					verdictEvidence.Missing, verdictEvidence.Segment.TargetSegmentID)
++				if allowPending {
++					t.Logf("ASCEND_COMPACT_TARGET_EVIDENCE_PENDING %s", msg)
++				} else {
++					t.Fatalf("%s", msg)
++				}
++			}
++
++			// Queries after the merged segment is ready. The pre-compaction
++			// segments were retired, so correct neighbours can only be served by
++			// the merged segment.
++			for i, q := range queries {
++				gotIDs, gotDistances, err := ascendCompactSearch(ctx, client, collectionName, entity.FloatVector(q), topK)
++				if err != nil {
++					t.Fatalf("post-compaction %v", err)
++				}
++				for slot, d := range gotDistances {
++					if math.IsNaN(float64(d)) || math.IsInf(float64(d), 0) {
++						t.Fatalf("post-compaction query %d slot %d has a non-finite distance %v", i, slot, d)
++					}
++				}
++				match, err := ascendCompactCompareTopK(references[i], gotIDs, gotDistances, topK, distTol)
++				if err != nil {
++					t.Fatalf("post-compaction query %d: %v", i, err)
++				}
++				t.Logf("ASCEND_COMPACT_POST_MATCH query=%d slots=%d distance_matches=%d id_matches=%d boundary_ties=%d exact=%v",
++					i, match.Slots, match.DistanceMatches, match.IDMatches, match.BoundaryTies, match.Exact)
++			}
++
++			// The filtered path must reach the merged segment too.
++			filtered, err := client.Query(ctx, milvusclient.NewQueryOption(collectionName).
++				WithFilter(fmt.Sprintf("%s in [0, 1, 2, 3]", ascendCompactIDField)).
++				WithOutputFields(ascendCompactIDField))
++			if err != nil {
++				t.Fatalf("filtered query after compaction on %s: %v", collectionName, err)
++			}
++			if filtered.ResultCount != 4 {
++				t.Fatalf("filtered query returned %d rows, want 4 on %s", filtered.ResultCount, collectionName)
++			}
++
++			t.Logf("ASCEND_COMPACT_RESULT collection=%s dim=%d rows=%d segments_before=%d target_segment=%d target_rows=%d retired_inputs=%d topk=%d tol=%g",
++				collectionName, dim, rows, len(before), verdict.TargetSegmentID, verdict.TargetRows, verdict.RetiredSegments, topK, distTol)
++		})
++	}
++}
+diff --git a/tests/go_client/ascend/perf_test/ascend_flat_compaction_restart_test.go b/tests/go_client/ascend/perf_test/ascend_flat_compaction_restart_test.go
+new file mode 100644
+index 0000000000..80591ae1b8
+--- /dev/null
++++ b/tests/go_client/ascend/perf_test/ascend_flat_compaction_restart_test.go
+@@ -0,0 +1,290 @@
++// @lint-ignore-every LICENSELINT
++//
++// Restart verification for the merged segment.
++//
++// The lifecycle acceptance needs to show that the state a merge produced is
++// still there after the service is stopped and started again. This file is the
++// read-only half of that: it inspects a collection a previous run merged and
++// deliberately left in place, and it never inserts, drops, releases or rebuilds
++// anything. Anything it changed would be indistinguishable from the service
++// having rebuilt on its own, which is exactly what the check is trying to rule
++// out.
++//
++// It is pointed at the collection by name:
++//
++//	ASCEND_COMPACT_RESTART_COLLECTION=<collection from the merge run>
++//	ASCEND_COMPACT_RESTART_TARGET_SEGMENT=<target_segment the merge run printed>
++//	ASCEND_COMPACT_ROWS / _DIM / _TOP_K / _DIST_TOL as for the merge run
++//	ASCEND_COMPACT_FIXTURE=hamming (the fixture the collection was built with)
++//
++// What it reports: row counts and index state, whether the target segment is
++// still present, whether the collection had to be loaded again after the
++// restart (recorded, not treated as a defect), the plain query comparison
++// against the independent float64 reference, and a filtered query.
++
++package main
++
++import (
++	"context"
++	"fmt"
++	"math"
++	"os"
++	"strconv"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/milvus-io/milvus-proto/go-api/v2/commonpb"
++	"github.com/milvus-io/milvus/client/v2/column"
++	"github.com/milvus-io/milvus/client/v2/entity"
++	"github.com/milvus-io/milvus/client/v2/index"
++	"github.com/milvus-io/milvus/client/v2/milvusclient"
++)
++
++// firstSegmentID returns the only id in a single-element segment map, or 0.
++func firstSegmentID(segments map[int64]int64) int64 {
++	for id := range segments {
++		return id
++	}
++	return 0
++}
++
++func ascendCompactRestartEnvInt(key string, fallback int) int {
++	raw := strings.TrimSpace(os.Getenv(key))
++	if raw == "" {
++		return fallback
++	}
++	v, err := strconv.Atoi(raw)
++	if err != nil {
++		return fallback
++	}
++	return v
++}
++
++func TestAscendCompactRestartVerify(t *testing.T) {
++	if os.Getenv("MILVUS_ASCEND_ST") != "1" {
++		t.Skip("set MILVUS_ASCEND_ST=1 to run the Ascend service-level tests")
++	}
++	collectionName := strings.TrimSpace(os.Getenv("ASCEND_COMPACT_RESTART_COLLECTION"))
++	if collectionName == "" {
++		t.Fatalf("ASCEND_COMPACT_RESTART_COLLECTION must name the collection the merge run kept")
++	}
++	fixture, err := ascendCompactFixture()
++	if err != nil {
++		t.Fatalf("%v", err)
++	}
++	if fixture != ascendCompactFixtureHamming {
++		t.Fatalf("this check compares against the Hamming fixture, but ASCEND_COMPACT_FIXTURE=%q", fixture)
++	}
++	rows := ascendCompactRestartEnvInt("ASCEND_COMPACT_ROWS", ascendCompactDefaultRows)
++	dim := ascendCompactRestartEnvInt("ASCEND_COMPACT_DIM", ascendCompactDefaultDim)
++	topK := ascendCompactRestartEnvInt("ASCEND_COMPACT_TOP_K", ascendCompactDefaultTopK)
++	targetSegment := ascendCompactRestartEnvInt("ASCEND_COMPACT_RESTART_TARGET_SEGMENT", 0)
++	// The four input segments the merge consumed. Their absence is the property
++	// that matters; the merged segment's own id is not, because Milvus rewrites a
++	// freshly compacted segment when its stats task runs.
++	var inputSegments []int64
++	for _, raw := range strings.Split(strings.TrimSpace(os.Getenv("ASCEND_COMPACT_RESTART_INPUT_SEGMENTS")), ",") {
++		raw = strings.TrimSpace(raw)
++		if raw == "" {
++			continue
++		}
++		v, convErr := strconv.ParseInt(raw, 10, 64)
++		if convErr != nil {
++			t.Fatalf("ASCEND_COMPACT_RESTART_INPUT_SEGMENTS=%q is not a list of ids",
++				os.Getenv("ASCEND_COMPACT_RESTART_INPUT_SEGMENTS"))
++		}
++		inputSegments = append(inputSegments, v)
++	}
++
++	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
++	defer cancel()
++	client, err := milvusclient.New(ctx, &milvusclient.ClientConfig{Address: ascendPerfMilvusAddr()})
++	if err != nil {
++		t.Fatalf("connect Milvus: %v", err)
++	}
++	t.Cleanup(func() {
++		if err := client.Close(context.Background()); err != nil {
++			t.Errorf("close Milvus: %v", err)
++		}
++	})
++
++	// 1. The collection is still there, and this test did not create it.
++	exists, err := client.HasCollection(ctx, milvusclient.NewHasCollectionOption(collectionName))
++	if err != nil {
++		t.Fatalf("HasCollection %s: %v", collectionName, err)
++	}
++	if !exists {
++		t.Fatalf("collection %s is gone after the restart", collectionName)
++	}
++	t.Logf("ASCEND_COMPACT_RESTART_COLLECTION_PRESENT collection=%s", collectionName)
++
++	// 2. Row count and index state, read back rather than assumed. The row count
++	//    is taken from the index description (TotalRows) and from the segment set
++	//    below; this SDK's collection description does not carry a row count.
++	indexName := ascendPerfIndexName(collectionName)
++	describe := func(rpcCtx context.Context) (milvusclient.IndexDescription, error) {
++		return client.DescribeIndex(rpcCtx, milvusclient.NewDescribeIndexOption(collectionName, indexName))
++	}
++	idx, err := describe(ctx)
++	if err != nil {
++		t.Fatalf("DescribeIndex %s: %v", collectionName, err)
++	}
++	if idx.State != index.IndexState(commonpb.IndexState_Finished) {
++		t.Fatalf("index %s is in state %v after the restart, want Finished", indexName, idx.State)
++	}
++	if idx.IndexedRows != int64(rows) || idx.TotalRows != int64(rows) {
++		t.Fatalf("index %s reports indexed=%d total=%d, want %d",
++			indexName, idx.IndexedRows, idx.TotalRows, rows)
++	}
++	if idx.PendingIndexRows != 0 {
++		t.Fatalf("index %s reports %d pending rows after the restart",
++			indexName, idx.PendingIndexRows)
++	}
++	t.Logf("ASCEND_COMPACT_RESTART_INDEX collection=%s index=%s state=Finished indexed=%d total=%d pending=%d",
++		collectionName, indexName, idx.IndexedRows, idx.TotalRows, idx.PendingIndexRows)
++
++	// 3. The merged target segment is still present and the inputs are still gone.
++	segments, err := ascendCompactSegmentSet(ctx, client, collectionName)
++	if err != nil {
++		t.Fatalf("%v", err)
++	}
++	var total int64
++	targetPresent := targetSegment == 0
++	singleRowCount := int64(0)
++	for id, n := range segments {
++		total += n
++		if id == int64(targetSegment) {
++			targetPresent = true
++		}
++	}
++	if total != int64(rows) {
++		t.Fatalf("segments hold %d rows in total after the restart, want %d", total, rows)
++	}
++	// The inputs must be gone and must not have come back as separate segments.
++	returned := 0
++	for _, id := range inputSegments {
++		if _, still := segments[id]; still {
++			returned++
++		}
++	}
++	if returned != 0 {
++		t.Fatalf("%d input segment(s) are present again after the restart; segments=%s",
++			returned, ascendCompactDescribeSegments(segments))
++	}
++	if len(segments) != 1 {
++		t.Fatalf("the merged data is spread over %d segments after the restart, want 1; segments=%s",
++			len(segments), ascendCompactDescribeSegments(segments))
++	}
++	for _, n := range segments {
++		singleRowCount = n
++	}
++	if singleRowCount != int64(rows) {
++		t.Fatalf("the surviving segment holds %d rows, want %d", singleRowCount, rows)
++	}
++	// Milvus rewrites a freshly compacted segment when the datacoord stats task
++	// runs over it, so the id the merge printed need not be the id that survives
++	// to the restart. That is recorded, not treated as a defect: the same-run
++	// service log carries the origin/target pair that explains the change.
++	if !targetPresent && targetSegment != 0 {
++		t.Logf("ASCEND_COMPACT_RESTART_SEGMENT_REPLACED collection=%s merge_target=%d surviving_segment=%d rows=%d note=see the stats task in the same-run service log",
++			collectionName, targetSegment, firstSegmentID(segments), singleRowCount)
++	}
++	t.Logf("ASCEND_COMPACT_RESTART_SEGMENTS collection=%s segments=%s merge_target=%d target_present=%v inputs_present=%d total=%d",
++		collectionName, ascendCompactDescribeSegments(segments), targetSegment,
++		targetPresent, returned, total)
++
++	// 4. Query. A restart may legitimately leave the collection unloaded; that is
++	//    recorded, not treated as a defect, and it is not a rebuild.
++	code := ascendCompactFixtureQueryCodes(rows)[0]
++	query := ascendCompactHammingVector(code, dim)
++	loadedByThisTest := false
++	gotIDs, gotDistances, err := ascendCompactSearch(ctx, client, collectionName, entity.FloatVector(query), topK)
++	if err != nil && strings.Contains(strings.ToLower(err.Error()), "not loaded") {
++		t.Logf("ASCEND_COMPACT_RESTART_LOAD_REQUIRED collection=%s reason=%v", collectionName, err)
++		loadTask, loadErr := client.LoadCollection(ctx, milvusclient.NewLoadCollectionOption(collectionName))
++		if loadErr != nil {
++			t.Fatalf("load %s after the restart: %v", collectionName, loadErr)
++		}
++		if loadErr = loadTask.Await(ctx); loadErr != nil {
++			t.Fatalf("await load %s after the restart: %v", collectionName, loadErr)
++		}
++		loadedByThisTest = true
++		gotIDs, gotDistances, err = ascendCompactSearch(ctx, client, collectionName, entity.FloatVector(query), topK)
++	}
++	if err != nil {
++		t.Fatalf("query %s after the restart: %v", collectionName, err)
++	}
++	t.Logf("ASCEND_COMPACT_RESTART_LOAD collection=%s loaded_by_this_test=%v", collectionName, loadedByThisTest)
++
++	// The comparison is the same rule the merge run uses: every returned id must
++	// carry its own exact distance, the list must be non-decreasing, and no
++	// strictly nearer neighbour may be missing.
++	worst := 0.0
++	present := make(map[int64]bool, len(gotIDs))
++	badPairs := 0
++	for i, id := range gotIDs {
++		present[id] = true
++		want := float64(ascendCompactHammingStep * ascendCompactHammingDistance(code, int(id)))
++		if math.Abs(float64(gotDistances[i])-want) > ascendCompactDefaultDistTol {
++			badPairs++
++			t.Errorf("restart query slot %d: id %d returned distance %v, exact %v",
++				i, id, gotDistances[i], want)
++		}
++		if float64(gotDistances[i]) < worst-ascendCompactDefaultDistTol {
++			t.Errorf("restart query slot %d is out of order: %v after %v", i, gotDistances[i], worst)
++		}
++		worst = math.Max(worst, float64(gotDistances[i]))
++	}
++	missing := 0
++	for r := 0; r < rows; r++ {
++		exact := float64(ascendCompactHammingStep * ascendCompactHammingDistance(code, r))
++		if exact < worst-ascendCompactDefaultDistTol && !present[int64(r)] {
++			missing++
++		}
++	}
++	if badPairs != 0 || missing != 0 {
++		t.Fatalf("restart query mismatched %d pair(s) and omitted %d nearer neighbour(s)",
++			badPairs, missing)
++	}
++	t.Logf("ASCEND_COMPACT_RESTART_QUERY collection=%s slots=%d bad_pairs=%d nearer_missing=%d worst=%v",
++		collectionName, len(gotIDs), badPairs, missing, worst)
++
++	// 5. A filtered query must reach the same segment.
++	filtered, err := client.Query(ctx, milvusclient.NewQueryOption(collectionName).
++		WithFilter(fmt.Sprintf("%s in [0, 1, 2, 3]", ascendCompactIDField)).
++		WithOutputFields(ascendCompactIDField))
++	if err != nil {
++		t.Fatalf("filtered query on %s after the restart: %v", collectionName, err)
++	}
++	if filtered.ResultCount != 4 {
++		t.Fatalf("filtered query returned %d rows after the restart, want 4", filtered.ResultCount)
++	}
++	// A Query returns its rows as columns, not through ResultSet.IDs, so the id
++	// value has to be read from the column it asked for.
++	idColumn := filtered.GetColumn(ascendCompactIDField)
++	if idColumn == nil {
++		t.Fatalf("filtered query on %s returned no %s column", collectionName, ascendCompactIDField)
++	}
++	ints, ok := idColumn.(*column.ColumnInt64)
++	if !ok {
++		t.Fatalf("filtered %s column has type %T, want *column.ColumnInt64", ascendCompactIDField, idColumn)
++	}
++	seen := map[int64]bool{}
++	for _, id := range ints.Data() {
++		seen[id] = true
++	}
++	if len(seen) != 4 {
++		t.Fatalf("filtered query after the restart returned %d distinct id(s), want 4", len(seen))
++	}
++	for _, want := range []int64{0, 1, 2, 3} {
++		if !seen[want] {
++			t.Fatalf("filtered query after the restart did not return id %d (got %v)", want, ints.Data())
++		}
++	}
++	t.Logf("ASCEND_COMPACT_RESTART_FILTER collection=%s rows=%d ids=%v",
++		collectionName, filtered.ResultCount, ints.Data())
++
++	t.Logf("ASCEND_COMPACT_RESTART_RESULT collection=%s rows=%d segments=%d target_segment=%d target_present=%v pending=0 loaded_by_test=%v verdict=complete",
++		collectionName, rows, len(segments), targetSegment, targetPresent, loadedByThisTest)
++}
+diff --git a/tests/go_client/ascend/perf_test/tools/README.md b/tests/go_client/ascend/perf_test/tools/README.md
+new file mode 100644
+index 0000000000..e47a3228a9
+--- /dev/null
++++ b/tests/go_client/ascend/perf_test/tools/README.md
+@@ -0,0 +1,119 @@
++# 合并重建与同存储重启：运行与判定手册
++
++> **状态**：本目录的命令与脚本是这条验证链的预期执行路径，**尚未在真机上执行过**（需要运行中的 Milvus 服务与 NPU）。
++> 已在本地验证的是：从本 README 原样提取的命令在替身工具链下的接线（cwd、参数、pending 开关、退出码传播、
++> 缺状态文件时的拒绝）共 26 项检查，以及 `merge_verify.py` 对一对真实历史日志的判定与 4 个负例。
++> 真机执行请按下面的顺序进行，并以实际输出作为证据。
++
++
++本目录提供 `perf_test` 中合并/重启用例的**运行接线、同次日志判定工具**与运行步骤。用例本身在上一级目录：
++
++| 用例 | 文件 |
++| --- | --- |
++| `TestAscendFlatCompactionRebuild` | `../ascend_flat_compaction_rebuild_test.go` |
++| `TestAscendCompactRestartVerify` | `../ascend_flat_compaction_restart_test.go` |
++| 纯逻辑判定用例（不连服务） | `../ascend_flat_compaction_logic_test.go` |
++
++## 这个场景为什么单独有用例
++
++事故发生在 Milvus 把多个已成功建索引的小段合并成一个 100000 行、768 维的段时：新段的后台建索引命中 ACL 错误并终止了服务。只跑“新插入的小段”的 quick/full 走不到这条路径，而“集合可查询”也不证明合并出来的段曾经建过索引。
++
++## 前置：服务与一套环境变量
++
++**本目录的脚本都不属于 `review.sh`：`review.sh quick/full` 的范围是依赖审计与 C3/C4 矩阵（quick + C3 + C4），不包含注入、重启或本手册的判定。**
++
++其中 **`restart_service.sh` 会启停服务**——那是它的职责：它先停掉本任务的 pid，再用**同一数据目录**启动，并把重启后的日志写到 `milvus-restart.log`。`run_merge_and_judge.sh` 与 `run_restart_client.sh` **不启停服务**，它们只跑客户端测试；服务在跑步骤一之前必须已经在运行，首次启动与安全停止见《用户手册》第 6 节与第 13 节。
++
++脚本复用 C5 `review.env` 里已有的变量，不再另立一套：
++
++| 变量 | 用途 |
++| --- | --- |
++| `MILVUS_SOURCE_DIR` | 服务源码根；脚本据此进入 `tests/go_client` 并找到 `bin/milvus` |
++| `SERVICE_RUN_ROOT` | 服务数据目录；服务日志为 `<SERVICE_RUN_ROOT>/milvus.log` |
++| `RESULTS_DIR` | 本手册各步骤的输出目录 |
++| `MILVUS_ADDR` | 客户端地址 |
++| `GO_BIN` | Go 可执行文件 |
++| `HEALTH_URL` | 健康检查地址（仅停/启服务那一步用） |
++| `REVIEW_ENV` | `review.env` 的路径；下面每个命令块都先 `source` 它再用其中的变量 |
++
++三个脚本各自做前置检查：变量缺失、目录不存在、日志不存在、状态文件不存在时立即非零退出，不会带着空值继续跑。
++
++## 步骤一：合并并立即判定（一条命令）
++
++```bash
++source "$REVIEW_ENV"
++cd "$MILVUS_SOURCE_DIR/tests/go_client/ascend/perf_test/tools"
++bash run_merge_and_judge.sh
++```
++
++这一步内部按顺序做三件事，**任何一件失败整条命令就非零**：
++
++1. 跑一轮 `TestAscendFlatCompactionRebuild`，并显式设置 `ASCEND_COMPACT_ALLOW_PENDING_SEGMENT_EVIDENCE=1`。这一步的必要性来自用例本身：客户端 SDK 看不到“某个段是否建索引完成”的设备端状态，不设该开关时用例会停在 pending 并失败，后面的查询与结果输出都到不了。
++2. **紧接着用同一次运行的服务日志判定** `merge_verify.py`。判定不是可选后续，而是这条命令的一部分：放行开关只让本次运行被“记录”，判定才是结果。
++3. 从判定输出里**推导**保留的集合名、目标段与输入段，写入 `${RESULTS_DIR}/merge-state.env` 供步骤二使用——不靠人手抄 id，抄错会让步骤二变成在验证另一个集合。
++
++**`ASCEND_COMPACT_ALLOW_PENDING_SEGMENT_EVIDENCE=1` 本身不是通过**：它只表示“客户端侧检查通过、段级证据待同次服务日志确认”。没有第 2 步的判定，运行结果必须写成 pending/NOT_RUN。
++
++**只接受一轮**：状态文件里的集合、输入段与后继段必须来自判定结果中同一个轮次块；判定输出里出现零轮或多轮都会直接失败（多轮会让“哪个集合配哪个段”变得没有定义）。需要多轮时分开跑，每次用各自的结果目录。
++
++**状态文件的生命周期**：步骤一开始时会先把 `${RESULTS_DIR}/merge-state.env` 写成 `MERGE_STATE_VALID=0`，只有判定通过后才写成 `MERGE_STATE_VALID=1`（先写临时文件再原子改名，并回读校验）。所以本轮失败时，步骤三会拒绝一个 `VALID=0` 的状态文件，不会把上一轮的结果当成本轮。状态文件里不含任何实际写入的补丁或产品内容。
++
++成功信号：末行 `MERGE-JUDGED-OK state=...`。若判定失败，输出会明确写出“客户端侧运行本身不是验收”，退出码非零。
++
++## 步骤二：停服务、用同一数据目录重启
++
++```bash
++source "$REVIEW_ENV"
++cd "$MILVUS_SOURCE_DIR/tests/go_client/ascend/perf_test/tools"
++bash restart_service.sh
++```
++
++这一步按 pid 停服务：先核对 `/proc/<pid>/exe` 等于本任务的 `bin/milvus`、`/proc/<pid>/environ` 里的 `ETCD_DATA_DIR` 等于本任务的数据目录，再发 `TERM`；超时不发 `KILL`、不删数据。重启后的服务**追加写到 `<SERVICE_RUN_ROOT>/milvus-restart.log`**，所以步骤一用的 `milvus.log` 不会被覆盖——合并证据保持可读。
++
++该步检查 `/proc`，只能在运行服务的 Linux 主机上执行；其他平台直接拒绝，不做猜测。
++
++成功信号：`RESTART-SERVICE-OK pid=...`。
++
++## 步骤三：只读复验
++
++```bash
++source "$REVIEW_ENV"
++cd "$MILVUS_SOURCE_DIR/tests/go_client/ascend/perf_test/tools"
++bash run_restart_client.sh
++```
++
++它只跑 `TestAscendCompactRestartVerify`，集合与段 id 全部来自步骤一写的状态文件：不插入、不重建、不删除。
++
++判定不只是退出码：还要求日志里出现 `--- PASS: TestAscendCompactRestartVerify`、**没有任何 `--- SKIP`**、有 `ok` 包结果行，并且有目标集合的 `ASCEND_COMPACT_RESTART_RESULT ... verdict=complete` 与 `pending=0` 与 `ASCEND_COMPACT_RESTART_SEGMENTS`。空输出、零用例、只有别的用例通过都会失败。成功信号：`RESTART-VERIFY-OK collection=...`。
++
++**“重启后可查”只证明重启后服务可用，不等同于“原索引文件被直接复用”。**
++
++## 判定工具本身
++
++`merge_verify.py <client.log> <service.log>` 需要**同一次运行**的客户端日志与服务日志（`run_merge_and_judge.sh` 已经按这个要求调用）。它逐轮重新推导：输入快照与实际发出的 Compact 是否一致、每个输入段是否建成 ASCEND_FLAT/L2 并到达 Finished、是否恰好产生一个 `rows` 行的后继段且输入段退役、集合索引是否 `Finished` 且 `indexed == total == rows`、目标段（或 stats task 替换后的段）是否在同次运行内到达 Finished、合并后的数据是否真的被服务到、合并后是否还有输入段被加载，以及运行自己报告的逐槽位比对（不精确的 id 集合要用夹具自身的并列结构解释，不能直接采信）。
++
++末行 `R8-MERGE-VERIFY-OK rounds=N` 且退出码 0 才算通过；`-NOTE` 行是可解释的说明，不改变结论。
++
++单独复用（例如对已保存的日志重新判定）：
++
++```bash
++python3 "$MILVUS_SOURCE_DIR/tests/go_client/ascend/perf_test/tools/merge_verify.py" \
++    "$RESULTS_DIR/merge-client.log" "$SERVICE_RUN_ROOT/milvus.log"
++```
++
++注意 `merge_verify.py` 的路径是 `ascend/perf_test/tools/` 之下；在 `tests/go_client` 目录里写 `tools/merge_verify.py` 是找不到文件的。
++
++## 夹具参数与限流
++
++| 参数 | 默认 | 含义 |
++| --- | --- | --- |
++| `MERGE_ROWS` | 100000 | 合并后的目标行数 |
++| `MERGE_DIM` | 768 | 维度 |
++| `MERGE_SEGMENTS` | 4 | 输入段数，每段 `ROWS/SEGMENTS` 行 |
++
++出厂 0.1 qps 的 flush 限流保留：客户端会打印 `ASCEND_COMPACT_FLUSH_RETRY`，有界重试是**预期现象**，不要为它放宽服务配置。`ASCEND_COMPACT_KEEP_COLLECTION=1` 是本手册唯一会留下数据的开关；步骤一用 `REPEAT=1`，所以只留下一个集合，步骤二重启的就是它。
++
++## 这些用例回答与不回答什么
++
++- 回答：合并是否真的产生单个目标段并让它建好索引、输入段是否退役、合并后的数据是否被服务、同一数据目录重启后是否仍可查。
++- 不回答：是否**没有**发生过任何设备错误（要看同次服务日志与 plog）、其他 metric 或维度的合并行为、并发与多卡、容器化部署。
+diff --git a/tests/go_client/ascend/perf_test/tools/merge_verify.py b/tests/go_client/ascend/perf_test/tools/merge_verify.py
+new file mode 100644
+index 0000000000..6da0866fec
+--- /dev/null
++++ b/tests/go_client/ascend/perf_test/tools/merge_verify.py
+@@ -0,0 +1,357 @@
++#!/usr/bin/env python3
++"""Independent judgement of the merge-lifecycle evidence.
++
++Reads the client log of one merge run and the service log of the same run and
++re-derives, per round, the facts the acceptance rests on. It is deliberately
++separate from the Go test: the test asserts from inside the client, this reads
++what the service actually logged, and a claim that appears in neither is absent.
++
++Usage: merge_verify.py <client.log> <service.log>
++
++The client log is the -v output of TestAscendFlatCompactionRebuild; the service
++log must come from the SAME run (same service process). Nothing is inferred
++across runs.
++
++Per round it checks:
++  1. the fixture and shape the run declares;
++  2. the input snapshot the Compact was actually issued over, and that any change
++     since the earlier snapshot is one the run itself reported;
++  3. every input segment built as ASCEND_FLAT / L2 and reaching Finished;
++  4. an explicit Compact over exactly those inputs;
++  5. exactly one new segment of exactly `rows` rows, with the inputs retired;
++  6. the collection index Finished with indexed == total == rows and pending == 0;
++  7. the target segment (or the segment the datacoord stats task replaced it
++     with) built as ASCEND_FLAT / L2 and reaching Finished in the same run;
++  8. the merged data served: either the surviving segment carries a load event,
++     or its inputs are gone and a post-merge query matched every slot;
++  9. no input segment loaded after the merge;
++ 10. the run's own slot comparisons, with any inexact id set confirmed against
++     the fixture's own tie structure rather than taken on trust.
++"""
++
++import re
++import sys
++from collections import defaultdict
++
++GO_TS = re.compile(r"^\[(\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2}\.\d+) ")
++CPP_TS = re.compile(r"^[IWEC](\d{8} \d{2}:\d{2}:\d{2}\.\d+) ")
++
++
++def ts_of(line):
++    m = GO_TS.match(line) or CPP_TS.match(line)
++    return m.group(1) if m else None
++
++
++def kv(line, key):
++    m = re.search(r"\b" + key + r"=([^\s\]]+)", line)
++    return m.group(1).strip('"') if m else None
++
++
++def kv_list(line, key):
++    """The full bracketed value of `key=[...]`, spaces and all."""
++    m = re.search(re.escape(key) + r"=\[([^\]]*)\]", line)
++    return m.group(1) if m else None
++
++
++def state_name(value):
++    """IndexState as the log prints it: the protobuf number, not the name."""
++    try:
++        n = int(value)
++    except (TypeError, ValueError):
++        return value
++    return {0: "None", 1: "Unissued", 2: "InProgress", 3: "Finished",
++            4: "Failed", 5: "Retry"}.get(n, "unknown(%s)" % value)
++
++
++def parse_segments(text):
++    """'4711(25000), 4712(25000)' -> {4711: 25000}"""
++    out = {}
++    for sid, rows in re.findall(r"(\d+)\((\d+)\)", text or ""):
++        out[int(sid)] = int(rows)
++    return out
++
++
++def load(path):
++    with open(path, errors="replace") as fh:
++        return fh.read().splitlines()
++
++
++def rounds_from_client(client):
++    out, order = {}, []
++    for line in client:
++        m = re.search(r"ASCEND_COMPACT_RESULT collection=(\S+)", line)
++        if not m:
++            continue
++        name = m.group(1)
++        if name not in out:
++            order.append(name)
++            out[name] = {}
++        r = out[name]
++        for key in ("dim", "rows", "segments_before", "target_segment", "target_rows",
++                    "retired_inputs", "topk", "tol"):
++            v = kv(line, key)
++            if v is not None:
++                r[key] = v
++    for line in client:
++        m = re.search(r"ASCEND_COMPACT_BEFORE collection=(\S+)", line)
++        if m and m.group(1) in out:
++            out[m.group(1)]["before"] = kv_list(line, "segments")
++        m = re.search(r"ASCEND_COMPACT_INPUTS_CHANGED collection=(\S+)", line)
++        if m and m.group(1) in out:
++            out[m.group(1)]["inputs_changed"] = True
++        m = re.search(r"ASCEND_COMPACT_TRIGGER collection=(\S+) compaction_id=(\d+)", line)
++        if m and m.group(1) in out:
++            out[m.group(1)]["trigger"] = kv_list(line, "segments_before")
++            out[m.group(1)]["compaction_id"] = m.group(2)
++        m = re.search(
++            r"ASCEND_COMPACT_MERGED collection=(\S+) target_segment=(\d+) target_rows=(\d+) "
++            r"new_segments=(\d+) retired_inputs=(\d+)", line)
++        if m and m.group(1) in out:
++            out[m.group(1)]["merged"] = m.group(2, 3, 4, 5)
++        m = re.search(
++            r"ASCEND_COMPACT_POST_INDEX collection=(\S+) index=(\S+) state=(\S+) "
++            r"indexed_rows=(\d+) total_rows=(\d+) pending_rows=(\d+)", line)
++        if m and m.group(1) in out:
++            out[m.group(1)]["post_index"] = m.group(3, 4, 5, 6)
++        m = re.search(r"ASCEND_COMPACT_EVIDENCE collection=(\S+) level=(\S+)", line)
++        if m and m.group(1) in out:
++            out[m.group(1)]["evidence_level"] = m.group(2)
++    return [(name, out[name]) for name in order]
++
++
++def builds_by_segment(service):
++    """segment id -> list of (timestamp, phase), from the index node's records.
++
++    Keyed by TaskID and matched to the finish line by buildID, because several
++    segment builds run concurrently: a single "current build" cursor would
++    attribute every finish to whichever build started last.
++    """
++    task_to_seg, builds = {}, defaultdict(list)
++    for line in service:
++        if "IndexNode building index" in line:
++            task, seg = kv(line, "TaskID"), kv(line, "segmentID")
++            if task and seg:
++                task_to_seg[task] = int(seg)
++                builds[int(seg)].append((ts_of(line), "start"))
++        elif "finish index task success" in line:
++            task = kv(line, "buildID")
++            if task in task_to_seg:
++                builds[task_to_seg[task]].append((ts_of(line), "finished"))
++    return builds
++
++
++def index_params_for(service, segment_id):
++    """(ascend_flat, l2, numRows) for the first build request of `segment_id`."""
++    for line in service:
++        if "IndexNode building index" in line and kv(line, "segmentID") == str(segment_id):
++            return ("ASCEND_FLAT" in line, "metric_type" in line and "L2" in line,
++                    int(kv(line, "numRows") or 0))
++    return (False, False, 0)
++
++
++def loaded_segments(service):
++    first = {}
++    for line in service:
++        if "load segments..." in line or "received load segments request" in line:
++            seg = kv(line, "segmentID")
++            if seg:
++                t = ts_of(line)
++                if t and (int(seg) not in first or t < first[int(seg)]):
++                    first[int(seg)] = t
++    return first
++
++
++def stats_rewrites(service):
++    out = {}
++    for line in service:
++        if "add stats task" in line and "originSegmentID" in line:
++            o, t = kv(line, "originSegmentID"), kv(line, "targetSegmentID")
++            if o and t:
++                out[int(o)] = int(t)
++    return out
++
++
++def hamming_tie_at(rows, query_code, k):
++    """(tied, count) for the level that holds the k-th smallest distance."""
++    counts = defaultdict(int)
++    for r in range(rows):
++        counts[bin(query_code ^ r).count("1")] += 1
++    cumulative = 0
++    for h in sorted(counts):
++        cumulative += counts[h]
++        if cumulative >= k:
++            return counts[h] > 1, counts[h]
++    return False, 0
++
++
++def main():
++    if len(sys.argv) < 3:
++        raise SystemExit("usage: merge_verify.py <client.log> <service.log>")
++    client, service = load(sys.argv[1]), load(sys.argv[2])
++    rounds = rounds_from_client(client)
++    if not rounds:
++        print("R8-MERGE-VERIFY-FAILED: no ASCEND_COMPACT_RESULT line in the client log")
++        return 1
++
++    builds = builds_by_segment(service)
++    loaded = loaded_segments(service)
++    rewrites = stats_rewrites(service)
++    failures, notes = [], []
++
++    for name, r in rounds:
++        rows = int(r.get("rows", 0))
++        segments = int(r.get("segments_before", 0))
++        per = rows // segments if segments else 0
++        print("  %s" % name)
++
++        # 2. The snapshot the Compact was issued over is the authoritative input
++        #    set: the test re-reads it because Milvus may replace an input between
++        #    the two reads. A difference has to be one the run reported.
++        early = parse_segments(r.get("before"))
++        inputs = parse_segments(r.get("trigger"))
++        if not inputs:
++            failures.append("%s: no ASCEND_COMPACT_TRIGGER snapshot" % name)
++        elif len(inputs) < segments or sum(inputs.values()) != rows or any(v != per for v in inputs.values()):
++            failures.append("%s: compacted over %s, not %d x %d"
++                            % (name, r.get("trigger"), segments, per))
++        if early != inputs and not r.get("inputs_changed"):
++            failures.append("%s: the input set changed between the two snapshots without an "
++                            "ASCEND_COMPACT_INPUTS_CHANGED record" % name)
++        print("    inputs=%s (%d rows each, sum %d) changed_before_compact=%s reported=%s"
++              % (sorted(inputs), per, sum(inputs.values()), early != inputs,
++                 bool(r.get("inputs_changed"))))
++
++        # 3. every input built ASCEND_FLAT / L2 and finished
++        built = 0
++        for sid in inputs:
++            flat, l2, nrows = index_params_for(service, sid)
++            phases = [p for _, p in builds.get(sid, [])]
++            if flat and l2 and "start" in phases and "finished" in phases:
++                built += 1
++            else:
++                failures.append("%s: input segment %d build incomplete (ascend_flat=%s l2=%s phases=%s)"
++                                % (name, sid, flat, l2, sorted(set(phases))))
++        print("    inputs_built_ascend_flat_l2=%d/%d" % (built, len(inputs)))
++
++        # 4. the explicit compact
++        print("    compaction_id=%s" % r.get("compaction_id"))
++
++        # 5. one new merged segment
++        merged = r.get("merged")
++        if not merged:
++            failures.append("%s: no ASCEND_COMPACT_MERGED line" % name)
++            continue
++        target, trows = int(merged[0]), int(merged[1])
++        new_segments, retired = int(merged[2]), int(merged[3])
++        if trows != rows or new_segments != 1 or retired != len(inputs):
++            failures.append("%s: merged target_rows=%d new_segments=%d retired=%d, want %d/1/%d"
++                            % (name, trows, new_segments, retired, rows, len(inputs)))
++        print("    merged target=%d rows=%d new_segments=%d retired=%d"
++              % (target, trows, new_segments, retired))
++
++        # 7. the merged data built ASCEND_FLAT / L2 in the same run
++        surviving = target
++        if "finished" not in [p for _, p in builds.get(target, [])] and target in rewrites:
++            surviving = rewrites[target]
++            print("    stats task rewrote %d -> %d" % (target, surviving))
++        flat, l2, nrows = index_params_for(service, surviving)
++        phases = [p for _, p in builds.get(surviving, [])]
++        if not (flat and l2 and "start" in phases and "finished" in phases):
++            failures.append("%s: segment %d build incomplete (ascend_flat=%s l2=%s phases=%s)"
++                            % (name, surviving, flat, l2, sorted(set(phases))))
++        if nrows and nrows != rows:
++            failures.append("%s: segment %d was built with %d rows, want %d"
++                            % (name, surviving, nrows, rows))
++        print("    surviving segment=%d ascend_flat=%s l2=%s built_rows=%d finished=%s"
++              % (surviving, flat, l2, nrows, "finished" in phases))
++
++        # 9. no input loaded after the merge
++        target_ts = None
++        for t, p in builds.get(surviving, []):
++            if p == "finished" and t:
++                target_ts = t
++        late = [s for s in inputs if s in loaded and target_ts and loaded[s] > target_ts]
++        if late:
++            failures.append("%s: input segment(s) %s loaded after the merge" % (name, late))
++        print("    inputs_loaded_after_merge=%s" % late)
++
++        # 8. The merged data is served. A load event is the direct evidence; when
++        #    the compaction ran on the query node itself there is none, and the
++        #    argument then rests on there being no other segment that could answer
++        #    - inputs retired, one segment in the collection - plus a post-merge
++        #    query that matched every slot.
++        load_hits = {s: loaded[s] for s in (target, surviving) if s in loaded}
++        post_ok = any(
++            "ASCEND_COMPACT_POST_MATCH" in l and kv(l, "distance_matches") == kv(l, "slots")
++            for l in client)
++        if load_hits:
++            print("    load_evidence=%s" % load_hits)
++        elif retired == len(inputs) and new_segments == 1 and post_ok:
++            notes.append(
++                "%s: no load event for %d; the inputs are retired and the collection holds one "
++                "segment, and a post-merge query matched every slot, so the surviving segment is "
++                "the only one that could have answered" % (name, surviving))
++            print("    load_evidence=none (inputs retired, single segment, post-merge query matched)")
++        else:
++            failures.append("%s: the merged data is not shown to be served" % name)
++
++        # 6. the index state the run recorded
++        post = r.get("post_index")
++        if not post:
++            failures.append("%s: no ASCEND_COMPACT_POST_INDEX line" % name)
++        else:
++            state, indexed, total, pending = post
++            state = state_name(state)
++            if state != "Finished" or int(indexed) != rows or int(total) != rows or int(pending) != 0:
++                failures.append("%s: index state=%s indexed=%s total=%s pending=%s, want Finished/%d/%d/0"
++                                % (name, state, indexed, total, pending, rows, rows))
++            print("    index state=%s indexed=%s total=%s pending=%s"
++                  % (state, indexed, total, pending))
++        print("    evidence_level=%s" % r.get("evidence_level"))
++
++    # 10. The run's own slot comparisons. The rule is "every returned id carries
++    #     its own reference distance", not "the ids equal the reference's ids":
++    #     this fixture puts many rows at the same distance, so the k-th boundary
++    #     sits inside a tie group. An inexact id set is confirmed against the
++    #     fixture's own tie structure rather than taken on trust.
++    pre = [l for l in client if "ASCEND_COMPACT_PRE_MATCH" in l]
++    post = [l for l in client if "ASCEND_COMPACT_POST_MATCH" in l]
++    rows = int(rounds[0][1].get("rows", 0))
++    bad_dist, unexplained, tied_ok = 0, 0, 0
++    for l in pre + post:
++        slots = int(kv(l, "slots") or 0)
++        if int(kv(l, "distance_matches") or 0) != slots:
++            bad_dist += 1
++        if kv(l, "exact") == "false":
++            tied, _ = hamming_tie_at(rows, rows, slots)
++            if tied:
++                tied_ok += 1
++            else:
++                unexplained += 1
++    print("  slot comparisons: pre=%d post=%d distance_mismatches=%d "
++          "inexact_explained_by_a_tie=%d inexact_without_a_tie=%d"
++          % (len(pre), len(post), bad_dist, tied_ok, unexplained))
++    if bad_dist:
++        failures.append("%d slot comparison(s) had a distance that did not belong to its id" % bad_dist)
++    if unexplained:
++        failures.append("%d inexact id set(s) are not explained by a tie at the boundary" % unexplained)
++    if not pre or not post:
++        failures.append("the run did not report both pre- and post-merge query comparisons")
++
++    retries = len([l for l in client if "ASCEND_COMPACT_FLUSH_RETRY" in l])
++    print("  flush retries observed: %d (the shipped rate limit was in force)" % retries)
++
++    print()
++    for n in notes:
++        print("R8-MERGE-VERIFY-NOTE: %s" % n)
++    if failures:
++        for f in failures:
++            print("R8-MERGE-VERIFY-PROBLEM: %s" % f)
++        print("R8-MERGE-VERIFY-FAILED rounds=%d problems=%d" % (len(rounds), len(failures)))
++        return 1
++    print("R8-MERGE-VERIFY-OK rounds=%d" % len(rounds))
++    return 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/tests/go_client/ascend/perf_test/tools/restart_service.sh b/tests/go_client/ascend/perf_test/tools/restart_service.sh
+new file mode 100755
+index 0000000000..48790bf94f
+--- /dev/null
++++ b/tests/go_client/ascend/perf_test/tools/restart_service.sh
+@@ -0,0 +1,116 @@
++#!/usr/bin/env bash
++# Stop the service by pid and start it again over the SAME data directory.
++#
++# This is the only step of the merge/restart verification that touches a running
++# process, so it is deliberately narrow:
++#
++#   * the service is stopped by the pid in the pid file, and that pid is accepted
++#     only after its executable and its etcd data directory have been checked
++#     against this task's paths. A process that does not match is not signalled.
++#   * a process that does not exit within STOP_TIMEOUT is reported; no KILL is
++#     issued and nothing is deleted.
++#   * the restarted service appends to milvus-restart.log, so the merge run's
++#     evidence in milvus.log is not overwritten.
++#   * this inspects /proc and must run on the Linux host that runs the service.
++#     On another platform it refuses instead of guessing.
++#
++# Usage:
++#   . <review.env>
++#   bash restart_service.sh
++#
++# Optional: STOP_TIMEOUT (60), START_TIMEOUT (120).
++
++set -u -o pipefail
++
++die() { echo "RESTART-SERVICE-FAILED: $*" >&2; exit 1; }
++
++need_var() {
++    local name="$1" value="${!1:-}"
++    [ -n "${value}" ] || die "${name} is not set; source the review environment first"
++    printf '%s\n' "${value}"
++}
++
++need_abs_dir() {
++    local name="$1" value
++    value="$(need_var "${name}")"
++    case "${value}" in /*) ;; *) die "${name} must be an absolute path, got: ${value}" ;; esac
++    [ -d "${value}" ] || die "${name} is not a directory: ${value}"
++    printf '%s\n' "${value}"
++}
++
++# This step reads /proc/<pid>/exe and /proc/<pid>/environ to decide whether the
++# pid is this task's service. Those files exist only on Linux, and a fallback
++# that signalled a pid it could not identify would be worse than refusing.
++[ -d /proc/1 ] || die "this step inspects /proc and must run on the Linux host that runs the service"
++
++# Each assignment propagates its own failure: a helper that fails inside `$( )`
++# exits only the subshell, so without `|| exit 1` the script would carry on with an
++# empty value -- and this script signals a process.
++MILVUS_SOURCE_DIR="$(need_abs_dir MILVUS_SOURCE_DIR)" || exit 1
++SERVICE_RUN_ROOT="$(need_abs_dir SERVICE_RUN_ROOT)" || exit 1
++HEALTH_URL="$(need_var HEALTH_URL)" || exit 1
++
++MILVUS_BIN="${MILVUS_SOURCE_DIR}/bin/milvus"
++[ -x "${MILVUS_BIN}" ] || die "no service binary at ${MILVUS_BIN}"
++PID_FILE="${SERVICE_RUN_ROOT}/milvus.pid"
++RESTART_LOG="${SERVICE_RUN_ROOT}/milvus-restart.log"
++STOP_TIMEOUT="${STOP_TIMEOUT:-60}"
++START_TIMEOUT="${START_TIMEOUT:-120}"
++
++# ------------------------------------------------------------------ stop ----
++[ -r "${PID_FILE}" ] || die "no readable pid file at ${PID_FILE}"
++MILVUS_PID="$(cat "${PID_FILE}")"
++case "${MILVUS_PID}" in ''|*[!0-9]*) die "invalid pid in ${PID_FILE}: ${MILVUS_PID}" ;; esac
++[ -e "/proc/${MILVUS_PID}/exe" ] || die "pid ${MILVUS_PID} is not running; start the service before this step"
++running_exe="$(readlink -f "/proc/${MILVUS_PID}/exe")" || die "cannot read the executable of pid ${MILVUS_PID}"
++[ "${running_exe}" = "$(readlink -f "${MILVUS_BIN}")" ] ||
++    die "pid ${MILVUS_PID} runs ${running_exe}, not ${MILVUS_BIN}; refusing to signal it"
++tr '\0' '\n' < "/proc/${MILVUS_PID}/environ" | grep -Fx -- "ETCD_DATA_DIR=${SERVICE_RUN_ROOT}/data/etcd" >/dev/null ||
++    die "pid ${MILVUS_PID} does not use ${SERVICE_RUN_ROOT}/data/etcd; refusing to signal it"
++
++echo "== stopping pid ${MILVUS_PID}"
++kill -TERM "${MILVUS_PID}" || die "kill -TERM ${MILVUS_PID} failed"
++deadline=$((SECONDS + STOP_TIMEOUT))
++while [ -e "/proc/${MILVUS_PID}" ]; do
++    [ "${SECONDS}" -lt "${deadline}" ] ||
++        die "pid ${MILVUS_PID} did not exit within ${STOP_TIMEOUT}s; no KILL was issued and the data directory is untouched"
++    sleep 1
++done
++echo "   stopped pid ${MILVUS_PID}"
++
++# ----------------------------------------------------------------- start ----
++echo "== starting the service over the same data directory"
++export ETCD_CONFIG_PATH="${SERVICE_RUN_ROOT}/embed-etcd.yaml"
++export MILVUSCONF="${MILVUS_SOURCE_DIR}/configs"
++export ETCD_USE_EMBED=true
++export ETCD_DATA_DIR="${SERVICE_RUN_ROOT}/data/etcd"
++export ETCD_ENDPOINTS="127.0.0.1:${ETCD_CLIENT_PORT:-2379}"
++export COMMON_STORAGETYPE=local
++export LOCALSTORAGE_PATH="${SERVICE_RUN_ROOT}/data/local"
++export MQ_TYPE=rocksmq
++export ROCKSMQ_PATH="${SERVICE_RUN_ROOT}/data/rocksmq"
++export LOG_LEVEL=info
++cd "${MILVUS_SOURCE_DIR}" || die "cannot enter ${MILVUS_SOURCE_DIR}"
++nohup "${MILVUS_BIN}" run standalone >> "${RESTART_LOG}" 2>&1 &
++NEW_PID=$!
++printf '%s\n' "${NEW_PID}" > "${PID_FILE}" || die "cannot write the pid file ${PID_FILE}"
++
++health_ok=0
++deadline=$((SECONDS + START_TIMEOUT))
++while [ "${SECONDS}" -lt "${deadline}" ]; do
++    if ! kill -0 "${NEW_PID}" 2>/dev/null; then
++        echo "RESTART-SERVICE-FAILED: pid ${NEW_PID} died during startup; tail of ${RESTART_LOG}:" >&2
++        tail -20 "${RESTART_LOG}" >&2
++        exit 1
++    fi
++    if curl --fail --silent --show-error --max-time 5 "${HEALTH_URL}" >/dev/null 2>&1; then
++        health_ok=1
++        break
++    fi
++    sleep 1
++done
++[ "${health_ok}" -eq 1 ] || die "the service did not become healthy within ${START_TIMEOUT}s; see ${RESTART_LOG}"
++[ "$(readlink -f "/proc/${NEW_PID}/exe")" = "$(readlink -f "${MILVUS_BIN}")" ] ||
++    die "pid ${NEW_PID} is not ${MILVUS_BIN}"
++echo "   started pid ${NEW_PID}, health OK"
++echo "RESTART-SERVICE-OK pid=${NEW_PID} service_log=${RESTART_LOG}"
+diff --git a/tests/go_client/ascend/perf_test/tools/run_merge_and_judge.sh b/tests/go_client/ascend/perf_test/tools/run_merge_and_judge.sh
+new file mode 100755
+index 0000000000..6d7d8f82b3
+--- /dev/null
++++ b/tests/go_client/ascend/perf_test/tools/run_merge_and_judge.sh
+@@ -0,0 +1,260 @@
++#!/usr/bin/env bash
++# Step 1 of the merge/restart verification: run the merged-segment rebuild test
++# and judge it from the same run's service log.
++#
++# The two actions belong together and are deliberately one command:
++#
++#   * the Go test cannot see per-segment index state through the SDK, so it stops
++#     at "the target-segment evidence is pending" unless the run is explicitly
++#     allowed to record that state. Setting ASCEND_COMPACT_ALLOW_PENDING_SEGMENT_EVIDENCE=1
++#     records the run; it is NOT an acceptance. The acceptance is the judgement
++#     below, which reads the service log of the same run.
++#   * so the judge runs here, immediately, and a failed judgement fails this
++#     command. A run whose evidence is pending and unjudged must never look like
++#     a pass.
++#
++# This step accepts exactly ONE round and takes the collection, its input segments
++# and its successor segment from that single round's block. Mixing a collection
++# from one round with a segment from another would produce a state file that
++# describes no real run.
++#
++# Every path is resolved and checked before anything runs, and each assignment
++# propagates its own failure: a helper that fails inside `$( )` exits only the
++# subshell, so without `|| exit 1` the script would carry on with an empty value
++# and fail much later -- or appear to succeed.
++#
++# The state file is invalidated before the run and written only on success, so a
++# failed round can never leave an earlier round's state in place for step 3.
++#
++# Usage:
++#   source "$REVIEW_ENV"
++#   bash run_merge_and_judge.sh
++#
++# Optional: MERGE_STATE_FILE (default $RESULTS_DIR/merge-state.env),
++#           MERGE_ROWS / MERGE_DIM / MERGE_SEGMENTS (default 100000 / 768 / 4).
++# Exit status is non-zero if any precondition fails, the test fails, the judge
++# fails, or the state file cannot be derived and written.
++
++set -u -o pipefail
++
++HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
++VERIFY="${HERE}/merge_verify.py"
++
++die() { echo "MERGE-FAILED: $*" >&2; exit 1; }
++
++need_var() {
++    local name="$1" value="${!1:-}"
++    [ -n "${value}" ] || die "${name} is not set; source the review environment first"
++    printf '%s\n' "${value}"
++}
++
++need_abs_dir() {
++    local name="$1" value
++    value="$(need_var "${name}")"
++    case "${value}" in /*) ;; *) die "${name} must be an absolute path, got: ${value}" ;; esac
++    [ -d "${value}" ] || die "${name} is not a directory: ${value}"
++    printf '%s\n' "${value}"
++}
++
++# ---------------------------------------------------------------------------
++# The results directory first: the state file lives in it, and the state file is
++# invalidated before anything else happens.
++# ---------------------------------------------------------------------------
++RESULTS_DIR="$(need_abs_dir RESULTS_DIR)" || exit 1
++mkdir -p "${RESULTS_DIR}" || die "cannot create RESULTS_DIR ${RESULTS_DIR}"
++
++MERGE_STATE_FILE="${MERGE_STATE_FILE:-${RESULTS_DIR}/merge-state.env}"
++case "${MERGE_STATE_FILE}" in
++    /*) ;;
++    *) die "MERGE_STATE_FILE must be an absolute path, got: ${MERGE_STATE_FILE}" ;;
++esac
++[ ! -d "${MERGE_STATE_FILE}" ] || die "MERGE_STATE_FILE is a directory: ${MERGE_STATE_FILE}"
++[ ! -L "${MERGE_STATE_FILE}" ] || die "MERGE_STATE_FILE is a symlink; refusing to write through it: ${MERGE_STATE_FILE}"
++state_parent="${MERGE_STATE_FILE%/*}"
++[ -d "${state_parent}" ] || die "the directory for MERGE_STATE_FILE does not exist: ${state_parent}"
++
++# Invalidate first. From here on any failure leaves a state file that step 3
++# refuses to use, so a failed round cannot be mistaken for the previous one.
++if ! printf '%s\n' \
++    '# A merge run started and has not succeeded yet. Step 3 refuses this file.' \
++    'MERGE_STATE_VALID=0' > "${MERGE_STATE_FILE}"; then
++    die "cannot invalidate the state file ${MERGE_STATE_FILE}"
++fi
++echo "== state file invalidated until this run succeeds: ${MERGE_STATE_FILE}"
++
++# ---------------------------------------------------------------------------
++# Remaining inputs. Each assignment propagates its own failure.
++# ---------------------------------------------------------------------------
++MILVUS_SOURCE_DIR="$(need_abs_dir MILVUS_SOURCE_DIR)" || exit 1
++SERVICE_RUN_ROOT="$(need_abs_dir SERVICE_RUN_ROOT)" || exit 1
++MILVUS_ADDR="$(need_var MILVUS_ADDR)" || exit 1
++GO_BIN="$(need_var GO_BIN)" || exit 1
++[ -x "${GO_BIN}" ] || die "GO_BIN is not executable: ${GO_BIN}"
++[ -f "${VERIFY}" ] || die "the judgement tool is missing: ${VERIFY}"
++
++CLIENT_DIR="${MILVUS_SOURCE_DIR}/tests/go_client"
++[ -d "${CLIENT_DIR}" ] || die "no Go client module at ${CLIENT_DIR}"
++SERVICE_LOG="${SERVICE_RUN_ROOT}/milvus.log"
++[ -s "${SERVICE_LOG}" ] || die "no service log at ${SERVICE_LOG}; start the service first (this tool does not start it)"
++
++MERGE_ROWS="${MERGE_ROWS:-100000}"
++MERGE_DIM="${MERGE_DIM:-768}"
++MERGE_SEGMENTS="${MERGE_SEGMENTS:-4}"
++CLIENT_LOG="${RESULTS_DIR}/merge-client.log"
++VERIFY_LOG="${RESULTS_DIR}/merge-verify.log"
++
++# One round only: a single kept collection is what step 3 restarts over, and the
++# derivation below requires the round count to be exactly one.
++echo "== running the merged-segment rebuild test (one round, collection kept)"
++echo "   client log : ${CLIENT_LOG}"
++echo "   service log: ${SERVICE_LOG}"
++echo "   note       : ASCEND_COMPACT_ALLOW_PENDING_SEGMENT_EVIDENCE=1 records a run"
++echo "                whose segment-level evidence is pending. It is NOT a pass;"
++echo "                the judgement below decides, and it must still pass."
++
++rc=0
++(
++    cd "${CLIENT_DIR}" || exit 1
++    MILVUS_ADDR="${MILVUS_ADDR}" MILVUS_ASCEND_ST=1 \
++    GO111MODULE=on \
++    ASCEND_COMPACT_FIXTURE=hamming \
++    ASCEND_COMPACT_DIM="${MERGE_DIM}" \
++    ASCEND_COMPACT_ROWS="${MERGE_ROWS}" \
++    ASCEND_COMPACT_SEGMENTS="${MERGE_SEGMENTS}" \
++    ASCEND_COMPACT_MIN_SEGMENTS="${MERGE_SEGMENTS}" \
++    ASCEND_COMPACT_TOP_K=10 ASCEND_COMPACT_DIST_TOL=1e-3 \
++    ASCEND_COMPACT_TIMEOUT=4h ASCEND_COMPACT_INDEX_TIMEOUT=30m ASCEND_COMPACT_POLL=5s \
++    ASCEND_COMPACT_REPEAT=1 ASCEND_COMPACT_KEEP_COLLECTION=1 \
++    ASCEND_COMPACT_ALLOW_PENDING_SEGMENT_EVIDENCE=1 \
++    "${GO_BIN}" test ./ascend/perf_test/ \
++        -run '^TestAscendFlatCompactionRebuild$' -v -count=1 -timeout 12h
++) > "${CLIENT_LOG}" 2>&1 || rc=$?
++if [ "${rc}" -ne 0 ]; then
++    echo "MERGE-FAILED: the test exited ${rc}; last lines of ${CLIENT_LOG}:" >&2
++    tail -20 "${CLIENT_LOG}" >&2
++    exit "${rc}"
++fi
++echo "   test exit=0"
++
++# The judgement is not optional: without it the run above is an unverified
++# pending state, not a result.
++echo "== judging the run from its own service log"
++vrc=0
++python3 "${VERIFY}" "${CLIENT_LOG}" "${SERVICE_LOG}" > "${VERIFY_LOG}" 2>&1 || vrc=$?
++sed 's/^/   /' "${VERIFY_LOG}"
++if [ "${vrc}" -ne 0 ]; then
++    echo "MERGE-FAILED: the same-run judgement did not pass (exit ${vrc}); the client-side run alone is NOT acceptance" >&2
++    exit "${vrc}"
++fi
++echo "   judgement exit=0"
++
++# ---------------------------------------------------------------------------
++# Derive the restart inputs from the judged output: exactly one round, and every
++# value taken from that round's own block.
++# ---------------------------------------------------------------------------
++derived="$(python3 - "${VERIFY_LOG}" <<'PY'
++import re
++import sys
++
++path = sys.argv[1]
++try:
++    lines = open(path, errors="replace").read().splitlines()
++except OSError as exc:
++    sys.exit(f"cannot read {path}: {exc}")
++
++# A round block is the two-space-indented collection name followed by its
++# four-space-indented facts. The trailing summary lines are indented as well but
++# are not collection names (they contain spaces or punctuation).
++rounds = []
++current = None
++for line in lines:
++    match = re.match(r"^  ([A-Za-z0-9_]+)\s*$", line)
++    if match:
++        current = {"name": match.group(1), "lines": []}
++        rounds.append(current)
++        continue
++    if current is not None and line.startswith("    "):
++        current["lines"].append(line)
++        continue
++    if current is not None and line and not line.startswith(" "):
++        current = None
++
++if len(rounds) != 1:
++    names = ", ".join(r["name"] for r in rounds) or "<none>"
++    sys.exit(f"expected exactly one round in {path}, found {len(rounds)}: {names}")
++
++round_ = rounds[0]
++body = "\n".join(round_["lines"])
++
++
++def grab(pattern, what):
++    match = re.search(pattern, body)
++    if not match:
++        sys.exit(f"the round block for {round_['name']} has no {what}")
++    return match.group(1)
++
++
++values = {
++    "MERGE_COLLECTION": round_["name"],
++    "MERGE_INPUT_SEGMENTS": grab(r"inputs=\[([0-9, ]+)\]", "input segment list").replace(" ", ""),
++    "MERGE_ROWS": grab(r"merged target=[0-9]+ rows=([0-9]+)", "row count"),
++    "MERGE_TARGET_SEGMENT": grab(r"surviving segment=([0-9]+)", "surviving segment id"),
++}
++for key, value in values.items():
++    print(f"{key}={value}")
++PY
++)" || die "could not derive the restart inputs from ${VERIFY_LOG} (see the message above)"
++
++MERGE_COLLECTION=""; MERGE_INPUT_SEGMENTS=""; MERGE_ROWS_DERIVED=""; MERGE_TARGET_SEGMENT=""
++while IFS='=' read -r key value; do
++    case "${key}" in
++        MERGE_COLLECTION) MERGE_COLLECTION="${value}" ;;
++        MERGE_INPUT_SEGMENTS) MERGE_INPUT_SEGMENTS="${value}" ;;
++        MERGE_ROWS) MERGE_ROWS_DERIVED="${value}" ;;
++        MERGE_TARGET_SEGMENT) MERGE_TARGET_SEGMENT="${value}" ;;
++    esac
++done <<< "${derived}"
++[ -n "${MERGE_COLLECTION}" ] || die "the derivation produced no collection name"
++[ -n "${MERGE_INPUT_SEGMENTS}" ] || die "the derivation produced no input segment list"
++[ -n "${MERGE_ROWS_DERIVED}" ] || die "the derivation produced no row count"
++[ -n "${MERGE_TARGET_SEGMENT}" ] || die "the derivation produced no surviving segment id"
++
++# ---------------------------------------------------------------------------
++# Write the state file: temporary first, then into place, then read it back.
++# ---------------------------------------------------------------------------
++state_tmp="${MERGE_STATE_FILE}.tmp.$$"
++umask 077
++if ! {
++    printf '%s\n' \
++        '# Written by run_merge_and_judge.sh; read by run_restart_client.sh.' \
++        '# MERGE_STATE_VALID=1 means the run above was judged from its own service log.' \
++        'MERGE_STATE_VALID=1' \
++        "MERGE_COLLECTION='${MERGE_COLLECTION}'" \
++        "MERGE_TARGET_SEGMENT='${MERGE_TARGET_SEGMENT}'" \
++        "MERGE_INPUT_SEGMENTS='${MERGE_INPUT_SEGMENTS}'" \
++        "MERGE_ROWS='${MERGE_ROWS_DERIVED}'" \
++        "MERGE_SERVICE_LOG='${SERVICE_LOG}'" \
++        "MERGE_CLIENT_LOG='${CLIENT_LOG}'" \
++        "MERGE_VERIFY_LOG='${VERIFY_LOG}'" \
++        > "${state_tmp}"
++}; then
++    rm -f "${state_tmp}"
++    die "cannot write the state file (temporary ${state_tmp})"
++fi
++[ -s "${state_tmp}" ] || { rm -f "${state_tmp}"; die "the state file came out empty"; }
++if ! mv -f "${state_tmp}" "${MERGE_STATE_FILE}"; then
++    rm -f "${state_tmp}"
++    die "cannot move the state file into place at ${MERGE_STATE_FILE}"
++fi
++if ! { [ -f "${MERGE_STATE_FILE}" ] && [ ! -L "${MERGE_STATE_FILE}" ] && [ -s "${MERGE_STATE_FILE}" ]; }; then
++    die "the state file is not a non-empty regular file after writing: ${MERGE_STATE_FILE}"
++fi
++grep -q '^MERGE_STATE_VALID=1$' "${MERGE_STATE_FILE}" ||
++    die "the state file does not carry MERGE_STATE_VALID=1: ${MERGE_STATE_FILE}"
++
++echo "   kept collection : ${MERGE_COLLECTION}"
++echo "   target segment  : ${MERGE_TARGET_SEGMENT}"
++echo "   input segments  : ${MERGE_INPUT_SEGMENTS}"
++echo "   rows            : ${MERGE_ROWS_DERIVED}"
++echo "MERGE-JUDGED-OK state=${MERGE_STATE_FILE}"
++echo "Next: stop the service, start it over the same data directory, then run run_restart_client.sh"
+diff --git a/tests/go_client/ascend/perf_test/tools/run_restart_client.sh b/tests/go_client/ascend/perf_test/tools/run_restart_client.sh
+new file mode 100755
+index 0000000000..e9a622bc94
+--- /dev/null
++++ b/tests/go_client/ascend/perf_test/tools/run_restart_client.sh
+@@ -0,0 +1,132 @@
++#!/usr/bin/env bash
++# Step 3 of the merge/restart verification: the read-only check that runs against
++# the restarted service.
++#
++# It performs no service control and touches no data: it runs
++# TestAscendCompactRestartVerify with the collection and segment ids step 1
++# derived, so the restart cannot silently be verifying a different collection
++# than the one the merge produced.
++#
++# A passing exit code is not enough. `go test` exits 0 when a test is skipped, and
++# a stub that prints nothing and exits 0 also exits 0, so this step additionally
++# requires that:
++#   * the named test actually ran and PASSED (`--- PASS: TestAscendCompactRestartVerify`);
++#   * nothing was skipped (`--- SKIP` anywhere fails the step);
++#   * the package result line is `ok`;
++#   * the run reported its own verdict for the target collection
++#     (`ASCEND_COMPACT_RESTART_RESULT collection=<target> ... verdict=complete`,
++#     with `pending=0`) and produced the segment-level line for it.
++# An empty log, a zero-case run, or "some other test passed" all fail here.
++#
++# Usage:
++#   source "$REVIEW_ENV"
++#   bash run_restart_client.sh
++#
++# Optional: MERGE_STATE_FILE (default $RESULTS_DIR/merge-state.env).
++# Exit status is non-zero unless every check above holds.
++
++set -u -o pipefail
++
++die() { echo "RESTART-CLIENT-FAILED: $*" >&2; exit 1; }
++
++need_var() {
++    local name="$1" value="${!1:-}"
++    [ -n "${value}" ] || die "${name} is not set; source the review environment first"
++    printf '%s\n' "${value}"
++}
++
++need_abs_dir() {
++    local name="$1" value
++    value="$(need_var "${name}")"
++    case "${value}" in /*) ;; *) die "${name} must be an absolute path, got: ${value}" ;; esac
++    [ -d "${value}" ] || die "${name} is not a directory: ${value}"
++    printf '%s\n' "${value}"
++}
++
++# Each assignment propagates its own failure: a helper that fails inside `$( )`
++# exits only the subshell, so without `|| exit 1` the script would carry on with
++# an empty value and fail much later.
++MILVUS_SOURCE_DIR="$(need_abs_dir MILVUS_SOURCE_DIR)" || exit 1
++RESULTS_DIR="$(need_abs_dir RESULTS_DIR)" || exit 1
++MILVUS_ADDR="$(need_var MILVUS_ADDR)" || exit 1
++GO_BIN="$(need_var GO_BIN)" || exit 1
++[ -x "${GO_BIN}" ] || die "GO_BIN is not executable: ${GO_BIN}"
++
++CLIENT_DIR="${MILVUS_SOURCE_DIR}/tests/go_client"
++[ -d "${CLIENT_DIR}" ] || die "no Go client module at ${CLIENT_DIR}"
++
++MERGE_STATE_FILE="${MERGE_STATE_FILE:-${RESULTS_DIR}/merge-state.env}"
++RESTART_CLIENT_LOG="${RESULTS_DIR}/restart-client.log"
++[ -f "${MERGE_STATE_FILE}" ] || die "no state file at ${MERGE_STATE_FILE}; run run_merge_and_judge.sh first"
++[ ! -L "${MERGE_STATE_FILE}" ] || die "the state file is a symlink; refusing to read through it: ${MERGE_STATE_FILE}"
++# shellcheck disable=SC1090
++. "${MERGE_STATE_FILE}"
++# A state file that carries anything other than VALID=1 is from a round that did
++# not succeed (step 1 writes VALID=0 before it starts), and must not be used.
++[ "${MERGE_STATE_VALID:-0}" = "1" ] ||
++    die "the state file does not carry MERGE_STATE_VALID=1; it is from a round that did not succeed: ${MERGE_STATE_FILE}"
++for name in MERGE_COLLECTION MERGE_TARGET_SEGMENT MERGE_INPUT_SEGMENTS MERGE_ROWS; do
++    value="${!name:-}"
++    [ -n "${value}" ] || die "the state file does not define ${name}"
++done
++
++echo "== read-only restart verification (no insert, no rebuild, no drop)"
++echo "   collection     : ${MERGE_COLLECTION}"
++echo "   target segment : ${MERGE_TARGET_SEGMENT}"
++echo "   input segments : ${MERGE_INPUT_SEGMENTS}"
++echo "   client log     : ${RESTART_CLIENT_LOG}"
++
++rc=0
++(
++    cd "${CLIENT_DIR}" || exit 1
++    MILVUS_ADDR="${MILVUS_ADDR}" MILVUS_ASCEND_ST=1 \
++    GO111MODULE=on \
++    ASCEND_COMPACT_FIXTURE=hamming \
++    ASCEND_COMPACT_DIM=768 \
++    ASCEND_COMPACT_ROWS="${MERGE_ROWS}" \
++    ASCEND_COMPACT_TOP_K=10 \
++    ASCEND_COMPACT_RESTART_COLLECTION="${MERGE_COLLECTION}" \
++    ASCEND_COMPACT_RESTART_TARGET_SEGMENT="${MERGE_TARGET_SEGMENT}" \
++    ASCEND_COMPACT_RESTART_INPUT_SEGMENTS="${MERGE_INPUT_SEGMENTS}" \
++    "${GO_BIN}" test ./ascend/perf_test/ \
++        -run '^TestAscendCompactRestartVerify$' -v -count=1 -timeout 30m
++) > "${RESTART_CLIENT_LOG}" 2>&1 || rc=$?
++if [ "${rc}" -ne 0 ]; then
++    echo "RESTART-CLIENT-FAILED: the restart verification exited ${rc}; last lines of ${RESTART_CLIENT_LOG}:" >&2
++    tail -20 "${RESTART_CLIENT_LOG}" >&2
++    exit "${rc}"
++fi
++
++# From here the exit code is known to be 0, so each check below is what keeps a
++# skipped or empty run from being read as a pass.
++[ -s "${RESTART_CLIENT_LOG}" ] || die "the run produced no output at all: ${RESTART_CLIENT_LOG}"
++grep -q -- '--- PASS: TestAscendCompactRestartVerify' "${RESTART_CLIENT_LOG}" ||
++    die "the log does not show TestAscendCompactRestartVerify passing; last lines: $(tail -5 "${RESTART_CLIENT_LOG}" | tr '\n' '|')"
++if grep -q -- '--- SKIP' "${RESTART_CLIENT_LOG}"; then
++    die "the run contains a SKIP; a skipped test is not a pass: $(grep -m1 -- '--- SKIP' "${RESTART_CLIENT_LOG}")"
++fi
++grep -qE '^ok[[:space:]]' "${RESTART_CLIENT_LOG}" ||
++    die "the log has no 'ok' package line, so the package result is unproven"
++grep -q -- "ASCEND_COMPACT_RESTART_RESULT collection=${MERGE_COLLECTION} " "${RESTART_CLIENT_LOG}" ||
++    die "the log has no ASCEND_COMPACT_RESTART_RESULT for the target collection ${MERGE_COLLECTION}"
++result_line="$(grep -m1 -- "ASCEND_COMPACT_RESTART_RESULT collection=${MERGE_COLLECTION} " "${RESTART_CLIENT_LOG}")"
++case "${result_line}" in
++    *"verdict=complete"*) ;;
++    *) die "the restart result for ${MERGE_COLLECTION} is not verdict=complete: ${result_line}" ;;
++esac
++case "${result_line}" in
++    *"pending=0"*) ;;
++    *) die "the restart result for ${MERGE_COLLECTION} still reports pending rows: ${result_line}" ;;
++esac
++case "${result_line}" in
++    *"rows=${MERGE_ROWS}"*) ;;
++    *) die "the restart result reports a different row count than the merge did (${MERGE_ROWS}): ${result_line}" ;;
++esac
++grep -q -- "ASCEND_COMPACT_RESTART_SEGMENTS collection=${MERGE_COLLECTION} " "${RESTART_CLIENT_LOG}" ||
++    die "the log has no ASCEND_COMPACT_RESTART_SEGMENTS for ${MERGE_COLLECTION}; the segment-level check did not run"
++
++grep -hE 'ASCEND_COMPACT_RESTART_(RESULT|SEGMENTS|QUERY|FILTER|INDEX|SEGMENT_REPLACED)' "${RESTART_CLIENT_LOG}" | sed 's/^/   /' || true
++echo "   restart exit=0, target test PASSED, no SKIP, result matches ${MERGE_COLLECTION}"
++echo "RESTART-VERIFY-OK collection=${MERGE_COLLECTION} target_segment=${MERGE_TARGET_SEGMENT} log=${RESTART_CLIENT_LOG}"
++echo "Note: this proves the service is usable again over the same data directory."
++echo "      It does NOT prove the original index files were reused as-is."
